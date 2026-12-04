@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 import time
 from pathlib import Path
+from typing import AsyncIterator
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from infer_fp16 import convert_image_to_svg, ensure_model, health_payload
 
@@ -21,6 +23,7 @@ app = FastAPI(title="Unlimited-SVG", version="1.0.0")
 _infer_lock = asyncio.Lock()
 _busy = False
 _last_ms: float | None = None
+_inflight: int = 0
 
 
 @app.on_event("startup")
@@ -32,14 +35,24 @@ def _startup():
 @app.get("/health")
 def health():
     payload = health_payload()
-    payload["busy"] = _busy
+    payload["busy"] = _busy or _infer_lock.locked() or _inflight > 0
     payload["last_infer_ms"] = _last_ms
+    payload["inflight"] = _inflight
     return payload
 
 
+def _ndjson(obj: dict) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 @app.post("/v1/image2svg")
-async def image2svg(file: UploadFile = File(...)):
-    global _busy, _last_ms
+async def image2svg(file: UploadFile = File(...), stream: bool = False):
+    """Convert image to SVG.
+
+    - Default: plain SVG response (legacy).
+    - stream=1: NDJSON lines with partial / done / error events for mid-generation preview.
+    """
+    global _busy, _last_ms, _inflight
     suffix = Path(file.filename or "input.png").suffix.lower() or ".png"
     if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}:
         raise HTTPException(status_code=400, detail="unsupported image type")
@@ -50,29 +63,107 @@ async def image2svg(file: UploadFile = File(...)):
     if len(raw) > 80 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="image too large")
 
-    if _infer_lock.locked():
+    if _infer_lock.locked() or _inflight > 0:
         raise HTTPException(status_code=409, detail="SVG service busy, retry later")
 
-    async with _infer_lock:
-        _busy = True
-        t0 = time.time()
-        tmp_path = None
+    if not stream:
+        async with _infer_lock:
+            _busy = True
+            _inflight += 1
+            t0 = time.time()
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                    tmp.write(raw)
+                    tmp_path = tmp.name
+                fut = asyncio.get_running_loop().run_in_executor(
+                    None, convert_image_to_svg, tmp_path
+                )
+                try:
+                    svg = await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    svg = await fut
+                _last_ms = (time.time() - t0) * 1000.0
+                return PlainTextResponse(svg, media_type="image/svg+xml; charset=utf-8")
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=500, detail=str(e)[:800]) from e
+            finally:
+                _inflight = max(0, _inflight - 1)
+                _busy = _inflight > 0
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+    # ---- streaming NDJSON ----
+    await _infer_lock.acquire()
+    _busy = True
+    _inflight += 1
+    t0 = time.time()
+    tmp_path = None
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(raw)
+        tmp_path = tmp.name
+
+    queue: asyncio.Queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def on_partial(svg: str, chars: int) -> None:
+        loop.call_soon_threadsafe(
+            queue.put_nowait, {"event": "partial", "chars": chars, "svg": svg}
+        )
+
+    def run_infer() -> str:
+        return convert_image_to_svg(tmp_path, on_partial=on_partial)
+
+    async def events() -> AsyncIterator[bytes]:
+        global _busy, _last_ms, _inflight
+        fut = loop.run_in_executor(None, run_infer)
         try:
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                tmp.write(raw)
-                tmp_path = tmp.name
-            svg = await asyncio.to_thread(convert_image_to_svg, tmp_path)
-            _last_ms = (time.time() - t0) * 1000.0
-            return PlainTextResponse(svg, media_type="image/svg+xml; charset=utf-8")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)[:800]) from e
+            yield _ndjson({"event": "start"})
+            while True:
+                if fut.done():
+                    break
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
+                    yield _ndjson(item)
+                except asyncio.TimeoutError:
+                    # Keepalive so proxies/tunnels don't idle-drop the stream
+                    yield _ndjson({"event": "ping", "chars": 0})
+                    continue
+            # drain remaining partials
+            while not queue.empty():
+                yield _ndjson(queue.get_nowait())
+            try:
+                svg = await fut
+                _last_ms = (time.time() - t0) * 1000.0
+                yield _ndjson({"event": "done", "chars": len(svg), "svg": svg, "ms": _last_ms})
+            except Exception as e:
+                yield _ndjson({"event": "error", "detail": str(e)[:800]})
         finally:
-            _busy = False
+            # Always wait for the executor job so we don't orphan GPU work or clear
+            # busy while generation is still running (client disconnect / stream abort).
+            if not fut.done():
+                try:
+                    await fut
+                except Exception:
+                    pass
+            _inflight = max(0, _inflight - 1)
+            _busy = _inflight > 0
+            try:
+                _infer_lock.release()
+            except RuntimeError:
+                pass
             if tmp_path:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+
+    return StreamingResponse(events(), media_type="application/x-ndjson; charset=utf-8")
 
 
 @app.exception_handler(Exception)

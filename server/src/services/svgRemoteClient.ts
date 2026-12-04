@@ -4,10 +4,13 @@
 import axios from 'axios';
 import FormData from 'form-data';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 
 const DEFAULT_BASE = process.env.UNLIMITED_SVG_BASE_URL || 'http://127.0.0.1:18186';
-const TIMEOUT_MS = Number(process.env.UNLIMITED_SVG_TIMEOUT_MS || 15 * 60 * 1000);
+/** Complex longshots often need >15min; keep aligned with GPU max tokens. */
+const TIMEOUT_MS = Number(process.env.UNLIMITED_SVG_TIMEOUT_MS || 45 * 60 * 1000);
 
 export function getUnlimitedSvgBaseUrl(): string {
   return (process.env.UNLIMITED_SVG_BASE_URL || DEFAULT_BASE).replace(/\/$/, '');
@@ -21,6 +24,8 @@ export type SvgRemoteHealth = {
   busy?: boolean;
   detail?: string;
 };
+
+export type SvgPartialHandler = (info: { svg: string; chars: number }) => void;
 
 export async function checkSvgRemoteHealth(): Promise<SvgRemoteHealth> {
   const base = getUnlimitedSvgBaseUrl();
@@ -44,50 +49,125 @@ export async function checkSvgRemoteHealth(): Promise<SvgRemoteHealth> {
   }
 }
 
+/** Legacy non-streaming call. */
 export async function remoteImageToSvg(imagePath: string): Promise<string> {
+  return remoteImageToSvgStreaming(imagePath);
+}
+
+/**
+ * Stream NDJSON partials from GPU service; returns final SVG.
+ * onPartial is called whenever a repaired mid-generation preview is available.
+ */
+export async function remoteImageToSvgStreaming(
+  imagePath: string,
+  onPartial?: SvgPartialHandler,
+): Promise<string> {
   const base = getUnlimitedSvgBaseUrl();
   if (!fs.existsSync(imagePath)) {
     throw new Error(`源图不存在: ${imagePath}`);
   }
+
   const form = new FormData();
   form.append('file', fs.createReadStream(imagePath), {
     filename: path.basename(imagePath) || 'input.png',
     contentType: guessContentType(imagePath),
   });
 
-  try {
-    const res = await axios.post(`${base}/v1/image2svg`, form, {
-      headers: form.getHeaders(),
-      timeout: TIMEOUT_MS,
-      maxContentLength: 50 * 1024 * 1024,
-      maxBodyLength: 80 * 1024 * 1024,
-      responseType: 'text',
-      proxy: false as any,
-      validateStatus: () => true,
+  const url = new URL(`${base}/v1/image2svg`);
+  url.searchParams.set('stream', '1');
+
+  const isHttps = url.protocol === 'https:';
+  const lib = isHttps ? https : http;
+
+  return new Promise<string>((resolve, reject) => {
+    const req = lib.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port || (isHttps ? 443 : 80),
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers: form.getHeaders(),
+        timeout: TIMEOUT_MS,
+      },
+      (res) => {
+        if (res.statusCode === 409) {
+          reject(new Error('SVG 服务正忙，请稍后重试'));
+          res.resume();
+          return;
+        }
+        if (!res.statusCode || res.statusCode >= 400) {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            const body = Buffer.concat(chunks).toString('utf8');
+            reject(new Error(`SVG 服务错误 (${res.statusCode}): ${body.slice(0, 400)}`));
+          });
+          return;
+        }
+
+        let buf = '';
+        let finalSvg: string | null = null;
+        let streamError: string | null = null;
+
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          buf += chunk;
+          let idx: number;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.event === 'partial' && typeof ev.svg === 'string') {
+                onPartial?.({ svg: ev.svg, chars: Number(ev.chars) || ev.svg.length });
+              } else if (ev.event === 'ping') {
+                // keepalive from GPU service; ignore
+              } else if (ev.event === 'done' && typeof ev.svg === 'string') {
+                finalSvg = ev.svg;
+              } else if (ev.event === 'error') {
+                streamError = String(ev.detail || 'unknown error');
+              }
+            } catch {
+              // ignore malformed line
+            }
+          }
+        });
+        res.on('end', () => {
+          if (streamError) {
+            reject(new Error(`SVG 服务错误: ${streamError.slice(0, 400)}`));
+            return;
+          }
+          if (finalSvg && /<svg\b/i.test(finalSvg)) {
+            resolve(finalSvg);
+            return;
+          }
+          // Fallback: non-stream plain SVG body (legacy)
+          if (buf && /<svg\b/i.test(buf)) {
+            resolve(buf);
+            return;
+          }
+          reject(new Error('SVG 服务返回内容无效'));
+        });
+        res.on('error', reject);
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('SVG 推理超时，请缩小图片复杂度后重试'));
     });
-    if (res.status === 409) {
-      throw new Error('SVG 服务正忙，请稍后重试');
-    }
-    if (res.status >= 400) {
-      const detail = typeof res.data === 'string'
-        ? res.data
-        : (res.data?.detail || JSON.stringify(res.data));
-      throw new Error(`SVG 服务错误 (${res.status}): ${String(detail).slice(0, 400)}`);
-    }
-    const svg = String(res.data || '');
-    if (!/<svg\b/i.test(svg)) {
-      throw new Error('SVG 服务返回内容无效');
-    }
-    return svg;
-  } catch (e: any) {
-    if (e?.code === 'ECONNREFUSED') {
-      throw new Error('SVG 服务不可用：请确认 gpu05 服务已启动，或本机已 ssh -L 18186:127.0.0.1:18186 gpu05');
-    }
-    if (e?.code === 'ECONNABORTED' || /timeout/i.test(e?.message || '')) {
-      throw new Error('SVG 推理超时，请缩小图片复杂度后重试');
-    }
-    throw e;
-  }
+    req.on('error', (e: any) => {
+      if (e?.code === 'ECONNREFUSED') {
+        reject(new Error('SVG 服务不可用：请确认 gpu05 服务已启动，或隧道已接通'));
+        return;
+      }
+      reject(e);
+    });
+
+    form.pipe(req);
+  });
 }
 
 function guessContentType(p: string): string {

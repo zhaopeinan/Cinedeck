@@ -139,13 +139,18 @@ def ensure_model(model_dir: Path | None = None):
                         and len(raw) - last_chars >= PARTIAL_MIN_CHARS
                     ):
                         preview = try_partial_svg(raw, annotate=True)
-                        if preview:
-                            try:
-                                on_partial(preview, len(raw))
-                            except Exception:
-                                pass
-                            last_t = now
-                            last_chars = len(raw)
+                        # Always heartbeat progress — even when SVG cannot be repaired yet —
+                        # otherwise the UI freezes on the last successful preview forever.
+                        payload = preview or annotate_preview_svg(
+                            '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"></svg>',
+                            len(raw),
+                        )
+                        try:
+                            on_partial(payload, len(raw))
+                        except Exception:
+                            pass
+                        last_t = now
+                        last_chars = len(raw)
             finally:
                 th.join()
 
@@ -157,6 +162,17 @@ def ensure_model(model_dir: Path | None = None):
             if preview:
                 try:
                     on_partial(preview, len(cleaned))
+                except Exception:
+                    pass
+            elif cleaned:
+                try:
+                    on_partial(
+                        annotate_preview_svg(
+                            '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"></svg>',
+                            len(cleaned),
+                        ),
+                        len(cleaned),
+                    )
                 except Exception:
                     pass
             return holder.get("out")

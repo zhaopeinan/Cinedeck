@@ -26,15 +26,24 @@ VENV=/data/home/pnzhao/unlimited-svg/venv
   fastapi uvicorn starlette pydantic pydantic-core python-multipart \
   anyio sniffio idna h11 click annotated-types typing-extensions \
   httptools uvloop watchfiles websockets pyyaml || true
-# stop old
+# stop old — kill ALL matching servers (orphans can keep VRAM/GPU busy for hours)
 if [[ -f /data/home/pnzhao/unlimited-svg/service.pid ]]; then
   old=\$(cat /data/home/pnzhao/unlimited-svg/service.pid || true)
   if [[ -n "\$old" ]] && kill -0 "\$old" 2>/dev/null; then
     kill "\$old" || true
     sleep 2
+    kill -9 "\$old" 2>/dev/null || true
   fi
 fi
 pkill -f 'unlimited-svg/service/server.py' 2>/dev/null || true
+pkill -9 -f 'unlimited-svg/service/server.py' 2>/dev/null || true
+sleep 2
+# also reap any leftover venv python still holding GPU 6 from this service
+for p in \$(pgrep -f '/data/home/pnzhao/unlimited-svg/venv/bin/python' || true); do
+  if tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null | grep -q 'server.py'; then
+    kill -9 "\$p" 2>/dev/null || true
+  fi
+done
 sleep 1
 cd $REMOTE_DIR
 export CUDA_VISIBLE_DEVICES=6
