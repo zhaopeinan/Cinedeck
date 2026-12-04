@@ -27,7 +27,7 @@ const jobControls = new Map<string, JobControl>();
 
 const MAX_ATTEMPTS = Math.max(1, Number(process.env.UNLIMITED_SVG_MAX_ATTEMPTS || 3));
 /** No char progress for this long ⇒ stall (abort + retry). */
-const STALL_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_STALL_MS || 8 * 60 * 1000));
+const STALL_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_STALL_MS || 2 * 60 * 1000));
 const WATCHDOG_MS = 15_000;
 
 /** Mid-gen SVG often only has <defs>; inject a visible placeholder so preview isn't a blank box. */

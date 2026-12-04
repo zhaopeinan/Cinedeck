@@ -51,7 +51,7 @@ cd server && npm run dev
 - dispatcher：`UNLIMITED_SVG_BASE_URL=http://host.docker.internal:18186`
 - dispatcher 按 `workers_idle` **并发**出队，一路任务对应一个空闲 GPU worker
 - `UNLIMITED_SVG_TIMEOUT_MS` 默认 5 小时
-- 停滞保护：`UNLIMITED_SVG_STALL_MS` 默认 8 分钟无有效字符进度则中止并自动重试
+- 停滞保护：`UNLIMITED_SVG_STALL_MS` 默认 2 分钟无有效字符进度则中止并自动重试
 - 自动重试：`UNLIMITED_SVG_MAX_ATTEMPTS` 默认 3 次（含 Incomplete SVG / 路径退化）
 
 ## 产品入口
