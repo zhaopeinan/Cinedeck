@@ -365,16 +365,26 @@ const SvgStudioPage: React.FC = () => {
                       borderRadius: 8,
                       padding: 12,
                       background: '#f0f7ff',
-                      maxHeight: 420,
-                      overflow: 'auto',
-                      minHeight: 220,
+                      height: 360,
+                      overflow: 'hidden',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
                     }}
                     >
                       <img
                         key={`preview-${active.id}-${active.previewUpdatedAt || ''}`}
                         src={svgApi.previewUrl(active.id, active.previewUpdatedAt || Date.now())}
                         alt="svg preview in progress"
-                        style={{ width: '100%', height: 'auto', display: 'block', minHeight: 180, background: '#fff' }}
+                        style={{
+                          maxWidth: '100%',
+                          maxHeight: '100%',
+                          width: 'auto',
+                          height: 'auto',
+                          objectFit: 'contain',
+                          display: 'block',
+                          background: '#fff',
+                        }}
                       />
                     </div>
                   </>
@@ -387,15 +397,25 @@ const SvgStudioPage: React.FC = () => {
                       borderRadius: 8,
                       padding: 12,
                       background: '#fafafa',
-                      maxHeight: 420,
-                      overflow: 'auto',
+                      height: 360,
+                      overflow: 'hidden',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
                     }}
                     >
                       <img
                         key={`${active.id}-v${shownVersion}`}
                         src={svgApi.versionUrl(active.id, shownVersion)}
                         alt={`svg v${shownVersion}`}
-                        style={{ width: '100%', height: 'auto', display: 'block' }}
+                        style={{
+                          maxWidth: '100%',
+                          maxHeight: '100%',
+                          width: 'auto',
+                          height: 'auto',
+                          objectFit: 'contain',
+                          display: 'block',
+                        }}
                       />
                     </div>
                     <Space wrap>
