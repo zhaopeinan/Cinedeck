@@ -4,7 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import { SvgJobService, jobWorkDir } from './svgJobService';
-import { remoteImageToSvg } from './svgRemoteClient';
+import { remoteImageToSvgStreaming } from './svgRemoteClient';
 import { rasterizeTextPrompt } from './svgTextRaster';
 import type { LlmService } from './llmService';
 
@@ -12,9 +12,38 @@ let pumping = false;
 let llmRef: LlmService | null = null;
 let jobsRef: SvgJobService | null = null;
 
+/** Mid-gen SVG often only has <defs>; inject a visible placeholder so preview isn't a blank box. */
+function annotateDefsOnlyPreview(svg: string, rawChars = 0): string {
+  if (/正在构建图形定义/.test(svg)) return svg;
+  const defsEnd = svg.toLowerCase().lastIndexOf('</defs>');
+  const after = defsEnd >= 0 ? svg.slice(defsEnd + 7) : svg;
+  // Visible scene outside defs (ignore closing svg tag)
+  const scene = after.replace(/<\/svg>\s*$/i, '');
+  if (/<(path|rect|g|text|circle|use|image|polygon|polyline|ellipse|line)\b/i.test(scene)) {
+    return svg;
+  }
+  const note = rawChars > 0
+    ? `生成中：defs 阶段 · 约 ${rawChars} 字符`
+    : '生成中：正在构建图形定义（defs）…';
+  const placeholder =
+    '<rect width="1024" height="1024" fill="#f5f7fa"/>'
+    + `<text x="512" y="490" text-anchor="middle" font-family="sans-serif" font-size="28" fill="#8c8c8c">${note}</text>`
+    + '<text x="512" y="530" text-anchor="middle" font-family="sans-serif" font-size="18" fill="#bfbfbf">主画面元素稍后出现</text>';
+  if (/<\/svg>\s*$/i.test(svg)) {
+    return svg.replace(/<\/svg>\s*$/i, `${placeholder}</svg>`);
+  }
+  return `${svg}${placeholder}</svg>`;
+}
+
 export function initSvgWorker(jobs: SvgJobService, llm?: LlmService | null) {
   jobsRef = jobs;
   llmRef = llm || null;
+  try {
+    const n = jobs.recoverStaleRunning();
+    if (n > 0) console.warn(`[svgWorker] recovered ${n} stale running job(s)`);
+  } catch (e) {
+    console.warn('[svgWorker] stale recovery failed', e);
+  }
 }
 
 export function pumpSvgQueue(): void {
@@ -39,6 +68,8 @@ async function runOne(jobId: string): Promise<void> {
     progress: 5,
     message: '开始处理',
     started_at: new Date().toISOString(),
+    finished_at: null,
+    duration_ms: null,
   });
 
   const dir = jobWorkDir(jobId);
@@ -65,7 +96,26 @@ async function runOne(jobId: string): Promise<void> {
       jobs.patch(jobId, { progress: 25, message: '调用 SVG 推理服务…' });
     }
 
-    const svg = await remoteImageToSvg(imagePath!);
+    const previewPath = path.join(dir, 'preview.svg');
+    let lastPartialAt = 0;
+    const svg = await remoteImageToSvgStreaming(imagePath!, ({ svg: partial, chars }) => {
+      try {
+        fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
+      } catch {
+        // ignore preview IO errors
+      }
+      const now = Date.now();
+      if (now - lastPartialAt < 1500) return;
+      lastPartialAt = now;
+      const latest = jobs.get(jobId);
+      if (!latest || latest.status !== 'running') return;
+      // Map raw chars into 30–90% progress (soft estimate)
+      const est = Math.min(90, Math.max(30, Math.round(30 + Math.min(chars, 40000) / 40000 * 60)));
+      jobs.patch(jobId, {
+        progress: est,
+        message: `生成中（中间预览已更新，约 ${chars} 字符）`,
+      });
+    });
     // re-check cancel
     const latest = jobs.get(jobId);
     if (latest?.status === 'cancelled') {
@@ -73,26 +123,23 @@ async function runOne(jobId: string): Promise<void> {
       return;
     }
 
-    const outSvg = path.join(dir, 'output.svg');
-    fs.writeFileSync(outSvg, svg, 'utf-8');
-    fs.writeFileSync(path.join(dir, 'output.txt'), svg, 'utf-8');
-    jobs.patch(jobId, {
-      status: 'completed',
-      progress: 100,
-      message: '完成',
-      result_svg_path: outSvg,
-      finished_at: new Date().toISOString(),
-      error: null,
-    });
+    jobs.saveNewVersion(jobId, svg);
+    try {
+      if (fs.existsSync(previewPath)) fs.unlinkSync(previewPath);
+    } catch {
+      // ignore
+    }
   } catch (e: any) {
     const latest = jobs.get(jobId);
     if (latest?.status === 'cancelled') return;
+    const finishedAt = new Date().toISOString();
     jobs.patch(jobId, {
       status: 'failed',
       progress: latest?.progress ?? 0,
       message: '失败',
       error: String(e?.message || e).slice(0, 800),
-      finished_at: new Date().toISOString(),
+      finished_at: finishedAt,
+      // duration_ms auto-filled by patch from started_at/finished_at
     });
   }
 }

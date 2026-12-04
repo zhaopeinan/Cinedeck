@@ -29,6 +29,18 @@ export interface SvgJobRow {
   updated_at: string;
   started_at: string | null;
   finished_at: string | null;
+  version_count: number;
+  duration_ms: number | null;
+}
+
+export interface SvgVersionInfo {
+  version: number;
+  path: string;
+  createdAt: string | null;
+  isLatest: boolean;
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationMs: number | null;
 }
 
 export function jobWorkDir(jobId: string): string {
@@ -37,7 +49,152 @@ export function jobWorkDir(jobId: string): string {
   return dir;
 }
 
+export function versionsDir(jobId: string): string {
+  const dir = path.join(jobWorkDir(jobId), 'versions');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function versionFilePath(jobId: string, version: number): string {
+  return path.join(versionsDir(jobId), `v${String(version).padStart(3, '0')}.svg`);
+}
+
+export function versionMetaPath(jobId: string, version: number): string {
+  return path.join(versionsDir(jobId), `v${String(version).padStart(3, '0')}.meta.json`);
+}
+
+export function calcDurationMs(startedAt: string | null | undefined, finishedAt: string | null | undefined): number | null {
+  if (!startedAt || !finishedAt) return null;
+  const a = Date.parse(startedAt);
+  const b = Date.parse(finishedAt);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return null;
+  return b - a;
+}
+
+function readVersionMeta(jobId: string, version: number): {
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationMs: number | null;
+} {
+  const metaFile = versionMetaPath(jobId, version);
+  if (!fs.existsSync(metaFile)) {
+    return { startedAt: null, finishedAt: null, durationMs: null };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaFile, 'utf-8'));
+    return {
+      startedAt: raw.startedAt || null,
+      finishedAt: raw.finishedAt || null,
+      durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : calcDurationMs(raw.startedAt, raw.finishedAt),
+    };
+  } catch {
+    return { startedAt: null, finishedAt: null, durationMs: null };
+  }
+}
+
+function writeVersionMeta(
+  jobId: string,
+  version: number,
+  meta: { startedAt: string | null; finishedAt: string; durationMs: number | null },
+): void {
+  fs.writeFileSync(versionMetaPath(jobId, version), JSON.stringify(meta, null, 2), 'utf-8');
+}
+
+/** List saved SVG versions for a job (filesystem + version_count). */
+export function listSvgVersions(row: SvgJobRow): SvgVersionInfo[] {
+  const count = Math.max(0, Number(row.version_count) || 0);
+  const out: SvgVersionInfo[] = [];
+  for (let v = 1; v <= count; v++) {
+    const p = versionFilePath(row.id, v);
+    if (!fs.existsSync(p)) continue;
+    let createdAt: string | null = null;
+    try {
+      createdAt = fs.statSync(p).mtime.toISOString();
+    } catch {
+      createdAt = null;
+    }
+    const meta = readVersionMeta(row.id, v);
+    out.push({
+      version: v,
+      path: p,
+      createdAt: meta.finishedAt || createdAt,
+      isLatest: v === count,
+      startedAt: meta.startedAt,
+      finishedAt: meta.finishedAt || createdAt,
+      durationMs: meta.durationMs,
+    });
+  }
+  // Legacy: completed job with output.svg but no version_count yet
+  if (
+    out.length === 0
+    && row.result_svg_path
+    && fs.existsSync(row.result_svg_path)
+  ) {
+    let createdAt: string | null = null;
+    try {
+      createdAt = fs.statSync(row.result_svg_path).mtime.toISOString();
+    } catch {
+      createdAt = null;
+    }
+    out.push({
+      version: 1,
+      path: row.result_svg_path,
+      createdAt: row.finished_at || createdAt,
+      isLatest: true,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at || createdAt,
+      durationMs: row.duration_ms ?? calcDurationMs(row.started_at, row.finished_at || createdAt),
+    });
+  }
+  return out;
+}
+
+export function previewPath(jobId: string): string {
+  return path.join(jobWorkDir(jobId), 'preview.svg');
+}
+
 export function publicSvgJob(row: SvgJobRow) {
+  const versions = listSvgVersions(row).map((v) => ({
+    version: v.version,
+    createdAt: v.createdAt,
+    isLatest: v.isLatest,
+    startedAt: v.startedAt,
+    finishedAt: v.finishedAt,
+    durationMs: v.durationMs,
+  }));
+  const hasResult = versions.length > 0
+    || (row.status === 'completed' && !!row.result_svg_path && fs.existsSync(row.result_svg_path));
+
+  let durationMs = row.duration_ms ?? calcDurationMs(row.started_at, row.finished_at);
+  // live elapsed while generating
+  if ((row.status === 'running' || row.status === 'queued') && row.started_at && row.status === 'running') {
+    durationMs = calcDurationMs(row.started_at, new Date().toISOString());
+  }
+
+  const previewFile = previewPath(row.id);
+  let hasPreview = false;
+  let previewUpdatedAt: string | null = null;
+  let previewStage: 'none' | 'defs_only' | 'drawing' = 'none';
+  if (fs.existsSync(previewFile)) {
+    hasPreview = true;
+    try {
+      previewUpdatedAt = fs.statSync(previewFile).mtime.toISOString();
+    } catch {
+      previewUpdatedAt = null;
+    }
+    try {
+      const txt = fs.readFileSync(previewFile, 'utf-8');
+      // Rough: if closing </defs> exists and little/no scene after it (before placeholder text)
+      const defsEnd = txt.toLowerCase().lastIndexOf('</defs>');
+      const after = defsEnd >= 0 ? txt.slice(defsEnd + 7) : txt;
+      const hasScene = /<(path|rect|g|text|circle|use|image|polygon|polyline)\b/i.test(after)
+        && !/正在构建图形定义/.test(txt);
+      previewStage = hasScene ? 'drawing' : 'defs_only';
+    } catch {
+      previewStage = 'defs_only';
+    }
+  }
+
   return {
     id: row.id,
     mode: row.mode,
@@ -47,11 +204,18 @@ export function publicSvgJob(row: SvgJobRow) {
     progress: row.progress,
     message: row.message,
     error: row.error,
-    hasResult: row.status === 'completed' && !!row.result_svg_path && fs.existsSync(row.result_svg_path),
+    hasResult,
+    hasPreview,
+    previewUpdatedAt,
+    previewStage,
+    versionCount: versions.length,
+    versions,
+    canRetry: row.status === 'failed' || row.status === 'cancelled' || row.status === 'completed',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    durationMs,
   };
 }
 
@@ -83,14 +247,16 @@ export class SvgJobService {
       updated_at: now,
       started_at: null,
       finished_at: null,
+      version_count: 0,
+      duration_ms: null,
     };
     this.db.prepare(`
       INSERT INTO svg_jobs (
         id, user_id, mode, title, prompt, source_path, result_svg_path,
-        status, progress, message, error, created_at, updated_at, started_at, finished_at
+        status, progress, message, error, created_at, updated_at, started_at, finished_at, version_count, duration_ms
       ) VALUES (
         @id, @user_id, @mode, @title, @prompt, @source_path, @result_svg_path,
-        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at
+        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at, @version_count, @duration_ms
       )
     `).run(row);
     return row;
@@ -127,10 +293,31 @@ export class SvgJobService {
     return !!row;
   }
 
+  listRunning(): SvgJobRow[] {
+    return this.db.prepare(
+      `SELECT * FROM svg_jobs WHERE status = 'running' ORDER BY started_at ASC`,
+    ).all() as SvgJobRow[];
+  }
+
+  /** After process restart, in-memory workers are gone — fail leftover running rows. */
+  recoverStaleRunning(reason = '任务中断：服务重启或推理连接丢失，请重试'): number {
+    const rows = this.listRunning();
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      this.patch(row.id, {
+        status: 'failed',
+        message: '失败',
+        error: reason,
+        finished_at: now,
+      });
+    }
+    return rows.length;
+  }
+
   patch(
     id: string,
     patch: Partial<Pick<SvgJobRow,
-      'status' | 'progress' | 'message' | 'error' | 'source_path' | 'result_svg_path' | 'title' | 'started_at' | 'finished_at'
+      'status' | 'progress' | 'message' | 'error' | 'source_path' | 'result_svg_path' | 'title' | 'started_at' | 'finished_at' | 'version_count' | 'duration_ms'
     >>,
   ): SvgJobRow | null {
     const cur = this.get(id);
@@ -140,16 +327,38 @@ export class SvgJobService {
     let finished = cur.finished_at;
     if (status === 'completed' || status === 'failed' || status === 'cancelled') {
       finished = patch.finished_at ?? cur.finished_at ?? now;
+    } else if (status === 'queued' || status === 'running') {
+      finished = patch.finished_at !== undefined ? patch.finished_at : (status === 'queued' ? null : cur.finished_at);
     }
     let started = cur.started_at;
-    if (status === 'running' && !started) {
-      started = patch.started_at ?? now;
+    if (status === 'running') {
+      if (patch.started_at !== undefined) {
+        started = patch.started_at;
+      } else if (!started) {
+        started = now;
+      }
     }
+    if (status === 'queued' && patch.started_at === null) {
+      started = null;
+    }
+
+    let durationMs: number | null = patch.duration_ms !== undefined
+      ? patch.duration_ms
+      : (cur.duration_ms ?? null);
+    if (status === 'queued' && patch.duration_ms === null) {
+      durationMs = null;
+    } else if (
+      (status === 'completed' || status === 'failed' || status === 'cancelled')
+      && patch.duration_ms === undefined
+    ) {
+      durationMs = calcDurationMs(started, finished) ?? durationMs;
+    }
+
     this.db.prepare(`
       UPDATE svg_jobs SET
         status = ?, progress = ?, message = ?, error = ?,
         source_path = ?, result_svg_path = ?, title = ?,
-        updated_at = ?, started_at = ?, finished_at = ?
+        updated_at = ?, started_at = ?, finished_at = ?, version_count = ?, duration_ms = ?
       WHERE id = ?
     `).run(
       status,
@@ -162,6 +371,8 @@ export class SvgJobService {
       now,
       started,
       finished,
+      patch.version_count !== undefined ? patch.version_count : (cur.version_count ?? 0),
+      durationMs,
       id,
     );
     return this.get(id);
@@ -173,10 +384,99 @@ export class SvgJobService {
     if (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'cancelled') {
       return cur;
     }
-    // running 任务无法中断远端推理，仅标记；queued 可直接取消
     if (cur.status === 'queued') {
-      return this.patch(id, { status: 'cancelled', message: '已取消', progress: cur.progress });
+      return this.patch(id, {
+        status: 'cancelled',
+        message: '已取消',
+        progress: cur.progress,
+        finished_at: new Date().toISOString(),
+        duration_ms: 0,
+      });
     }
-    return this.patch(id, { status: 'cancelled', message: '已请求取消（若推理已开始可能仍会跑完）', progress: cur.progress });
+    const finishedAt = new Date().toISOString();
+    return this.patch(id, {
+      status: 'cancelled',
+      message: '已请求取消（若推理已开始可能仍会跑完）',
+      progress: cur.progress,
+      finished_at: finishedAt,
+      duration_ms: calcDurationMs(cur.started_at, finishedAt),
+    });
+  }
+
+  /**
+   * Retry failed/cancelled, or regenerate completed.
+   * Keeps existing version files; next success appends a new version.
+   */
+  retry(id: string): SvgJobRow | null {
+    const cur = this.get(id);
+    if (!cur) return null;
+    if (cur.status === 'queued' || cur.status === 'running') {
+      throw new Error('任务进行中，无法重试');
+    }
+    if (cur.mode === 'image' && (!cur.source_path || !fs.existsSync(cur.source_path))) {
+      throw new Error('缺少源图片，无法重试');
+    }
+    if (cur.mode === 'text' && !(cur.prompt || '').trim() && (!cur.source_path || !fs.existsSync(cur.source_path))) {
+      throw new Error('缺少文字描述，无法重试');
+    }
+
+    // Backfill legacy single output into versions/ so regenerate does not lose it
+    const existing = listSvgVersions(cur);
+    if (
+      cur.result_svg_path
+      && fs.existsSync(cur.result_svg_path)
+      && (cur.version_count || 0) === 0
+      && existing.length === 1
+      && existing[0].path === cur.result_svg_path
+    ) {
+      const dest = versionFilePath(cur.id, 1);
+      if (!fs.existsSync(dest)) {
+        fs.copyFileSync(cur.result_svg_path, dest);
+      }
+      const finishedAt = cur.finished_at || new Date().toISOString();
+      writeVersionMeta(cur.id, 1, {
+        startedAt: cur.started_at,
+        finishedAt,
+        durationMs: cur.duration_ms ?? calcDurationMs(cur.started_at, finishedAt),
+      });
+      this.patch(cur.id, { version_count: 1 });
+    }
+
+    const label = cur.status === 'completed' ? '重新生成排队中' : '重试排队中';
+    return this.patch(id, {
+      status: 'queued',
+      progress: 0,
+      message: label,
+      error: null,
+      started_at: null,
+      finished_at: null,
+      duration_ms: null,
+    });
+  }
+
+  /** Persist a successful SVG as a new version; returns updated row. */
+  saveNewVersion(id: string, svg: string): SvgJobRow | null {
+    const cur = this.get(id);
+    if (!cur) return null;
+    const next = Math.max(0, Number(cur.version_count) || 0) + 1;
+    const finishedAt = new Date().toISOString();
+    const startedAt = cur.started_at || finishedAt;
+    const durationMs = calcDurationMs(startedAt, finishedAt);
+    const verPath = versionFilePath(id, next);
+    fs.writeFileSync(verPath, svg, 'utf-8');
+    writeVersionMeta(id, next, { startedAt, finishedAt, durationMs });
+    const outSvg = path.join(jobWorkDir(id), 'output.svg');
+    fs.writeFileSync(outSvg, svg, 'utf-8');
+    fs.writeFileSync(path.join(jobWorkDir(id), 'output.txt'), svg, 'utf-8');
+    return this.patch(id, {
+      status: 'completed',
+      progress: 100,
+      message: `完成（版本 v${next}）`,
+      result_svg_path: outSvg,
+      version_count: next,
+      finished_at: finishedAt,
+      duration_ms: durationMs,
+      error: null,
+    });
   }
 }

@@ -6,13 +6,22 @@ import {
 } from 'antd';
 import {
   ArrowLeftOutlined, CloudUploadOutlined, DownloadOutlined, FileImageOutlined,
-  ReloadOutlined, StopOutlined,
+  RedoOutlined, ReloadOutlined, StopOutlined,
 } from '@ant-design/icons';
 import { svgApi } from '../../api';
 
 const { Title, Text, Paragraph } = Typography;
 const { Dragger } = Upload;
 const { TextArea } = Input;
+
+type SvgVersion = {
+  version: number;
+  createdAt?: string | null;
+  isLatest?: boolean;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+};
 
 type SvgJob = {
   id: string;
@@ -24,8 +33,36 @@ type SvgJob = {
   message?: string | null;
   error?: string | null;
   hasResult?: boolean;
+  hasPreview?: boolean;
+  previewUpdatedAt?: string | null;
+  previewStage?: 'none' | 'defs_only' | 'drawing';
+  versionCount?: number;
+  versions?: SvgVersion[];
+  canRetry?: boolean;
   createdAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  durationMs?: number | null;
 };
+
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}小时${m}分${s}秒`;
+  if (m > 0) return `${m}分${s}秒`;
+  return `${s}秒`;
+}
 
 const STATUS: Record<string, { text: string; color: string }> = {
   queued: { text: '排队中', color: 'default' },
@@ -44,10 +81,20 @@ const SvgStudioPage: React.FC = () => {
   const [jobs, setJobs] = useState<SvgJob[]>([]);
   const [activeId, setActiveId] = useState<string | null>(params.get('job'));
   const [submitting, setSubmitting] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [previewVersion, setPreviewVersion] = useState<number | null>(null);
   const [health, setHealth] = useState<{ ok: boolean; detail?: string; device?: string | null } | null>(null);
   const pollRef = useRef<number | null>(null);
 
   const active = useMemo(() => jobs.find((j) => j.id === activeId) || null, [jobs, activeId]);
+
+  const activeVersions = active?.versions || [];
+  const latestVersion = activeVersions.length
+    ? activeVersions[activeVersions.length - 1].version
+    : null;
+  const shownVersion = previewVersion
+    ?? latestVersion
+    ?? null;
 
   const loadJobs = useCallback(async () => {
     const res = await svgApi.listJobs();
@@ -70,6 +117,10 @@ const SvgStudioPage: React.FC = () => {
     void loadJobs();
     void loadHealth();
   }, [loadJobs, loadHealth]);
+
+  useEffect(() => {
+    setPreviewVersion(null);
+  }, [activeId]);
 
   useEffect(() => {
     const needPoll = jobs.some((j) => j.status === 'queued' || j.status === 'running');
@@ -133,6 +184,38 @@ const SvgStudioPage: React.FC = () => {
     await loadJobs();
   };
 
+  const retryJob = async (job: SvgJob) => {
+    setRetryingId(job.id);
+    try {
+      const res = await svgApi.retry(job.id);
+      const updated = res.data.data as SvgJob | undefined;
+      message.success(
+        job.status === 'completed'
+          ? '已重新排队生成，完成后会新增一个版本'
+          : '已重新排队',
+      );
+      setActiveId(job.id);
+      setPreviewVersion(null);
+      if (updated) {
+        setJobs((prev) => {
+          const rest = prev.filter((j) => j.id !== job.id);
+          return [updated, ...rest];
+        });
+      }
+      await loadJobs();
+    } catch (e: any) {
+      message.error(e?.response?.data?.error?.message || e?.message || '重试失败');
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const retryLabel = (job: SvgJob) => {
+    if (job.status === 'completed') return '重新生成';
+    if (job.status === 'cancelled') return '重新排队';
+    return '重试';
+  };
+
   return (
     <div style={{ maxWidth: 1100, margin: '0 auto', padding: '32px 20px 64px' }}>
       <Space style={{ marginBottom: 16 }}>
@@ -142,7 +225,7 @@ const SvgStudioPage: React.FC = () => {
 
       <Title level={2} style={{ marginBottom: 4 }}>矢量工坊</Title>
       <Paragraph type="secondary" style={{ marginBottom: 20 }}>
-        图片或文字转可编辑 SVG（gpu05 GPU6 · Unlimited-SVG）。复杂图通常需要 1–5 分钟。
+        图片或文字转可编辑 SVG（gpu05 GPU6 · Unlimited-SVG）。复杂图通常需要数分钟；失败可重试，成功也可重新生成并保留多版本。
       </Paragraph>
 
       {health && !health.ok && (
@@ -151,7 +234,7 @@ const SvgStudioPage: React.FC = () => {
           showIcon
           style={{ marginBottom: 16 }}
           message="SVG 推理服务暂不可用"
-          description={health.detail || '请确认 gpu05 服务已启动，或本机已建立端口转发：ssh -L 18186:127.0.0.1:18186 gpu05'}
+          description={health.detail || '请确认 gpu05 服务已启动，或本机已建立端口转发'}
         />
       )}
       {health?.ok && (
@@ -238,13 +321,66 @@ const SvgStudioPage: React.FC = () => {
                 <div>
                   <Tag color={STATUS[active.status]?.color}>{STATUS[active.status]?.text || active.status}</Tag>
                   <Text strong style={{ marginLeft: 8 }}>{active.title}</Text>
+                  {!!active.versionCount && (
+                    <Tag style={{ marginLeft: 8 }}>{active.versionCount} 个版本</Tag>
+                  )}
                 </div>
                 {(active.status === 'queued' || active.status === 'running') && (
                   <Progress percent={Math.round(active.progress || 0)} status="active" />
                 )}
                 {active.message && <Text type="secondary">{active.message}</Text>}
+                <div style={{
+                  fontSize: 13,
+                  lineHeight: 1.7,
+                  color: 'rgba(0,0,0,0.65)',
+                  background: '#fafafa',
+                  border: '1px solid #f0f0f0',
+                  borderRadius: 8,
+                  padding: '8px 12px',
+                }}
+                >
+                  <div>开始：{formatDateTime(active.startedAt)}</div>
+                  <div>结束：{formatDateTime(active.finishedAt)}</div>
+                  <div>
+                    耗时：{formatDuration(active.durationMs)}
+                    {active.status === 'running' ? '（进行中）' : ''}
+                  </div>
+                </div>
                 {active.error && <Alert type="error" message={active.error} />}
-                {active.hasResult && (
+
+                {active.status === 'running' && active.hasPreview && (
+                  <>
+                    <Alert
+                      type="info"
+                      showIcon
+                      message={
+                        active.previewStage === 'defs_only'
+                          ? '中间预览：还在生成图形定义（defs），主画面尚未画出，所以看起来像空白'
+                          : '中间预览（生成中，结构可能不完整）'
+                      }
+                      description={active.previewUpdatedAt ? `更新于 ${formatDateTime(active.previewUpdatedAt)}` : undefined}
+                    />
+                    <div style={{
+                      border: '1px dashed #91caff',
+                      borderRadius: 8,
+                      padding: 12,
+                      background: '#f0f7ff',
+                      maxHeight: 420,
+                      overflow: 'auto',
+                      minHeight: 220,
+                    }}
+                    >
+                      <img
+                        key={`preview-${active.id}-${active.previewUpdatedAt || ''}`}
+                        src={svgApi.previewUrl(active.id, active.previewUpdatedAt || Date.now())}
+                        alt="svg preview in progress"
+                        style={{ width: '100%', height: 'auto', display: 'block', minHeight: 180, background: '#fff' }}
+                      />
+                    </div>
+                  </>
+                )}
+
+                {active.hasResult && shownVersion != null && (
                   <>
                     <div style={{
                       border: '1px solid #e5e5e5',
@@ -256,24 +392,97 @@ const SvgStudioPage: React.FC = () => {
                     }}
                     >
                       <img
-                        src={svgApi.resultUrl(active.id)}
-                        alt="svg preview"
+                        key={`${active.id}-v${shownVersion}`}
+                        src={svgApi.versionUrl(active.id, shownVersion)}
+                        alt={`svg v${shownVersion}`}
                         style={{ width: '100%', height: 'auto', display: 'block' }}
                       />
                     </div>
-                    <Button
-                      icon={<DownloadOutlined />}
-                      href={svgApi.resultUrl(active.id)}
-                      target="_blank"
-                      block
-                    >
-                      下载 SVG
-                    </Button>
+                    <Space wrap>
+                      <Button
+                        icon={<DownloadOutlined />}
+                        href={svgApi.versionUrl(active.id, shownVersion)}
+                        target="_blank"
+                      >
+                        下载 v{shownVersion}
+                      </Button>
+                      {latestVersion != null && shownVersion !== latestVersion && (
+                        <Button
+                          href={svgApi.resultUrl(active.id)}
+                          target="_blank"
+                          icon={<DownloadOutlined />}
+                        >
+                          下载最新
+                        </Button>
+                      )}
+                    </Space>
                   </>
                 )}
+
+                {activeVersions.length > 0 && (
+                  <div>
+                    <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
+                      {activeVersions.length > 1 ? '历史版本' : '版本记录'}
+                    </Text>
+                    <Space direction="vertical" style={{ width: '100%' }} size="small">
+                      {[...activeVersions].reverse().map((v) => (
+                        <div
+                          key={v.version}
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '6px 0',
+                            borderBottom: '1px solid #f0f0f0',
+                          }}
+                        >
+                          <Space wrap>
+                            <Button
+                              size="small"
+                              type={shownVersion === v.version ? 'primary' : 'default'}
+                              onClick={() => setPreviewVersion(v.version)}
+                            >
+                              v{v.version}{v.isLatest ? ' · 最新' : ''}
+                            </Button>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              {formatDateTime(v.startedAt)} → {formatDateTime(v.finishedAt)}
+                              {' · '}
+                              {formatDuration(v.durationMs)}
+                            </Text>
+                          </Space>
+                          <a
+                            href={svgApi.versionUrl(active.id, v.version)}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            下载
+                          </a>
+                        </div>
+                      ))}
+                    </Space>
+                  </div>
+                )}
+
                 {(active.status === 'queued' || active.status === 'running') && (
                   <Button danger icon={<StopOutlined />} onClick={() => void cancelJob(active.id)}>
                     取消任务
+                  </Button>
+                )}
+
+                {active.canRetry && (
+                  <Button
+                    type={active.status === 'failed' ? 'primary' : 'default'}
+                    danger={active.status === 'failed'}
+                    icon={<RedoOutlined />}
+                    loading={retryingId === active.id}
+                    disabled={health?.ok === false}
+                    onClick={() => void retryJob(active)}
+                    block
+                  >
+                    {retryLabel(active)}
+                    {active.status === 'completed' ? '（保留旧版本）' : ''}
                   </Button>
                 )}
               </Space>
@@ -292,7 +501,28 @@ const SvgStudioPage: React.FC = () => {
               onClick={() => setActiveId(item.id)}
               actions={[
                 item.hasResult ? (
-                  <a key="dl" href={svgApi.resultUrl(item.id)} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>下载</a>
+                  <a
+                    key="dl"
+                    href={svgApi.resultUrl(item.id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    下载{item.versionCount && item.versionCount > 1 ? `最新(v${item.versionCount})` : ''}
+                  </a>
+                ) : null,
+                item.canRetry ? (
+                  <Button
+                    key="retry"
+                    type="link"
+                    size="small"
+                    icon={<RedoOutlined />}
+                    loading={retryingId === item.id}
+                    disabled={health?.ok === false}
+                    onClick={(e) => { e.stopPropagation(); void retryJob(item); }}
+                  >
+                    {retryLabel(item)}
+                  </Button>
                 ) : null,
                 (item.status === 'queued' || item.status === 'running') ? (
                   <Button
@@ -312,9 +542,23 @@ const SvgStudioPage: React.FC = () => {
                   <Space>
                     <Tag color={STATUS[item.status]?.color}>{STATUS[item.status]?.text || item.status}</Tag>
                     <span>{item.mode === 'text' ? '文字' : '图片'} · {item.title}</span>
+                    {!!item.versionCount && <Tag>{item.versionCount} 版</Tag>}
                   </Space>
                 )}
-                description={item.message || item.error || item.createdAt}
+                description={(
+                  <span>
+                    {item.message || item.error || ''}
+                    {(item.startedAt || item.durationMs != null) && (
+                      <span style={{ display: 'block', marginTop: 2, color: 'rgba(0,0,0,0.45)' }}>
+                        {item.startedAt ? `开始 ${formatDateTime(item.startedAt)}` : ''}
+                        {item.finishedAt ? ` · 结束 ${formatDateTime(item.finishedAt)}` : ''}
+                        {item.durationMs != null ? ` · 耗时 ${formatDuration(item.durationMs)}` : ''}
+                        {item.status === 'running' ? '（进行中）' : ''}
+                      </span>
+                    )}
+                    {!item.startedAt && !item.message && !item.error ? item.createdAt : null}
+                  </span>
+                )}
               />
             </List.Item>
           )}
