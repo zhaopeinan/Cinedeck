@@ -23,6 +23,16 @@ export type SvgRemoteHealth = {
   model_loaded?: boolean;
   busy?: boolean;
   detail?: string;
+  gateway?: boolean;
+  workers_total?: number;
+  workers_idle?: number;
+  workers_busy?: number;
+  gpus?: Array<{
+    index: number;
+    memory_free_mb?: number;
+    memory_used_mb?: number;
+    utilization?: number;
+  }>;
 };
 
 export type SvgPartialHandler = (info: { svg: string; chars: number }) => void;
@@ -33,11 +43,16 @@ export async function checkSvgRemoteHealth(): Promise<SvgRemoteHealth> {
     const res = await axios.get(`${base}/health`, { timeout: 8000, proxy: false as any });
     const data = res.data || {};
     return {
-      ok: !!data.ok && !!data.cuda,
-      cuda: !!data.cuda,
+      ok: !!data.ok && (data.cuda !== false),
+      cuda: data.cuda !== false,
       device: data.device ?? null,
       model_loaded: !!data.model_loaded,
       busy: !!data.busy,
+      gateway: !!data.gateway,
+      workers_total: Number(data.workers_total) || 0,
+      workers_idle: Number(data.workers_idle) || 0,
+      workers_busy: Number(data.workers_busy) || 0,
+      gpus: Array.isArray(data.gpus) ? data.gpus : undefined,
     };
   } catch (e: any) {
     return {

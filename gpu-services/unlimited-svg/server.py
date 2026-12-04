@@ -38,6 +38,8 @@ def health():
     payload["busy"] = _busy or _infer_lock.locked() or _inflight > 0
     payload["last_infer_ms"] = _last_ms
     payload["inflight"] = _inflight
+    payload["role"] = os.environ.get("UNLIMITED_SVG_ROLE", "worker")
+    payload["worker_gpu"] = os.environ.get("UNLIMITED_SVG_WORKER_GPU")
     return payload
 
 

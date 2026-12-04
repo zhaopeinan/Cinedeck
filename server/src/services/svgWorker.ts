@@ -1,16 +1,19 @@
 /**
- * Single-flight queue worker for svg_jobs → Unlimited-SVG remote.
+ * Queue worker for svg_jobs → Unlimited-SVG remote (multi-GPU gateway).
+ * Concurrency follows remote idle workers (one job per free GPU worker).
  */
 import fs from 'fs';
 import path from 'path';
 import { SvgJobService, jobWorkDir } from './svgJobService';
-import { remoteImageToSvgStreaming } from './svgRemoteClient';
+import { checkSvgRemoteHealth, remoteImageToSvgStreaming } from './svgRemoteClient';
 import { rasterizeTextPrompt } from './svgTextRaster';
 import type { LlmService } from './llmService';
 
 let pumping = false;
 let llmRef: LlmService | null = null;
 let jobsRef: SvgJobService | null = null;
+/** In-flight runOne promises started by this process (avoids double-claim races). */
+const localRunning = new Set<string>();
 
 /** Mid-gen SVG often only has <defs>; inject a visible placeholder so preview isn't a blank box. */
 function annotateDefsOnlyPreview(svg: string, rawChars = 0): string {
@@ -48,14 +51,41 @@ export function initSvgWorker(jobs: SvgJobService, llm?: LlmService | null) {
 
 export function pumpSvgQueue(): void {
   if (pumping || !jobsRef) return;
-  if (jobsRef.hasRunning()) return;
-  const next = jobsRef.listQueued()[0];
-  if (!next) return;
   pumping = true;
-  void runOne(next.id).finally(() => {
+  void fillQueue().finally(() => {
     pumping = false;
-    setImmediate(() => pumpSvgQueue());
   });
+}
+
+async function fillQueue(): Promise<void> {
+  const jobs = jobsRef;
+  if (!jobs) return;
+
+  let idleSlots = 1;
+  try {
+    const health = await checkSvgRemoteHealth();
+    if (!health.ok) return;
+    if (typeof health.workers_idle === 'number' && health.gateway) {
+      idleSlots = Math.max(0, health.workers_idle);
+    } else {
+      idleSlots = health.busy ? 0 : 1;
+    }
+  } catch {
+    idleSlots = jobs.countRunning() > 0 ? 0 : 1;
+  }
+  if (idleSlots <= 0) return;
+
+  const queued = jobs.listQueued();
+  const toStart = Math.min(idleSlots, queued.length);
+  for (let i = 0; i < toStart; i++) {
+    const id = queued[i].id;
+    if (localRunning.has(id)) continue;
+    localRunning.add(id);
+    void runOne(id).finally(() => {
+      localRunning.delete(id);
+      setImmediate(() => pumpSvgQueue());
+    });
+  }
 }
 
 async function runOne(jobId: string): Promise<void> {
@@ -132,12 +162,27 @@ async function runOne(jobId: string): Promise<void> {
   } catch (e: any) {
     const latest = jobs.get(jobId);
     if (latest?.status === 'cancelled') return;
+    const msg = String(e?.message || e);
+    // Soft busy: put back to queue so another GPU slot can pick it up
+    if (/正忙|busy|409/i.test(msg) && latest?.status === 'running') {
+      jobs.patch(jobId, {
+        status: 'queued',
+        progress: 0,
+        message: '等待空闲 GPU…',
+        error: null,
+        started_at: null,
+        finished_at: null,
+        duration_ms: null,
+      });
+      setTimeout(() => pumpSvgQueue(), 2000);
+      return;
+    }
     const finishedAt = new Date().toISOString();
     jobs.patch(jobId, {
       status: 'failed',
       progress: latest?.progress ?? 0,
       message: '失败',
-      error: String(e?.message || e).slice(0, 800),
+      error: msg.slice(0, 800),
       finished_at: finishedAt,
       // duration_ms auto-filled by patch from started_at/finished_at
     });

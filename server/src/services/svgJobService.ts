@@ -287,10 +287,14 @@ export class SvgJobService {
   }
 
   hasRunning(): boolean {
+    return this.countRunning() > 0;
+  }
+
+  countRunning(): number {
     const row = this.db.prepare(
-      `SELECT 1 AS ok FROM svg_jobs WHERE status = 'running' LIMIT 1`,
-    ).get() as { ok: number } | undefined;
-    return !!row;
+      `SELECT COUNT(*) AS n FROM svg_jobs WHERE status = 'running'`,
+    ).get() as { n: number } | undefined;
+    return Number(row?.n) || 0;
   }
 
   listRunning(): SvgJobRow[] {
