@@ -31,6 +31,8 @@ export interface SvgJobRow {
   finished_at: string | null;
   version_count: number;
   duration_ms: number | null;
+  /** How many inference attempts have been started for this job. */
+  attempt_count: number;
 }
 
 export interface SvgVersionInfo {
@@ -211,6 +213,7 @@ export function publicSvgJob(row: SvgJobRow) {
     versionCount: versions.length,
     versions,
     canRetry: row.status === 'failed' || row.status === 'cancelled' || row.status === 'completed',
+    attemptCount: row.attempt_count ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
@@ -249,14 +252,15 @@ export class SvgJobService {
       finished_at: null,
       version_count: 0,
       duration_ms: null,
+      attempt_count: 0,
     };
     this.db.prepare(`
       INSERT INTO svg_jobs (
         id, user_id, mode, title, prompt, source_path, result_svg_path,
-        status, progress, message, error, created_at, updated_at, started_at, finished_at, version_count, duration_ms
+        status, progress, message, error, created_at, updated_at, started_at, finished_at, version_count, duration_ms, attempt_count
       ) VALUES (
         @id, @user_id, @mode, @title, @prompt, @source_path, @result_svg_path,
-        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at, @version_count, @duration_ms
+        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at, @version_count, @duration_ms, @attempt_count
       )
     `).run(row);
     return row;
@@ -321,7 +325,7 @@ export class SvgJobService {
   patch(
     id: string,
     patch: Partial<Pick<SvgJobRow,
-      'status' | 'progress' | 'message' | 'error' | 'source_path' | 'result_svg_path' | 'title' | 'started_at' | 'finished_at' | 'version_count' | 'duration_ms'
+      'status' | 'progress' | 'message' | 'error' | 'source_path' | 'result_svg_path' | 'title' | 'started_at' | 'finished_at' | 'version_count' | 'duration_ms' | 'attempt_count'
     >>,
   ): SvgJobRow | null {
     const cur = this.get(id);
@@ -362,7 +366,7 @@ export class SvgJobService {
       UPDATE svg_jobs SET
         status = ?, progress = ?, message = ?, error = ?,
         source_path = ?, result_svg_path = ?, title = ?,
-        updated_at = ?, started_at = ?, finished_at = ?, version_count = ?, duration_ms = ?
+        updated_at = ?, started_at = ?, finished_at = ?, version_count = ?, duration_ms = ?, attempt_count = ?
       WHERE id = ?
     `).run(
       status,
@@ -377,6 +381,7 @@ export class SvgJobService {
       finished,
       patch.version_count !== undefined ? patch.version_count : (cur.version_count ?? 0),
       durationMs,
+      patch.attempt_count !== undefined ? patch.attempt_count : (cur.attempt_count ?? 0),
       id,
     );
     return this.get(id);

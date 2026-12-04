@@ -76,10 +76,14 @@ export async function remoteImageToSvg(imagePath: string): Promise<string> {
 export async function remoteImageToSvgStreaming(
   imagePath: string,
   onPartial?: SvgPartialHandler,
+  signal?: AbortSignal,
 ): Promise<string> {
   const base = getUnlimitedSvgBaseUrl();
   if (!fs.existsSync(imagePath)) {
     throw new Error(`源图不存在: ${imagePath}`);
+  }
+  if (signal?.aborted) {
+    throw new Error('生成已中止');
   }
 
   const form = new FormData();
@@ -95,6 +99,13 @@ export async function remoteImageToSvgStreaming(
   const lib = isHttps ? https : http;
 
   return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
     const req = lib.request(
       {
         protocol: url.protocol,
@@ -107,7 +118,7 @@ export async function remoteImageToSvgStreaming(
       },
       (res) => {
         if (res.statusCode === 409) {
-          reject(new Error('SVG 服务正忙，请稍后重试'));
+          settle(() => reject(new Error('SVG 服务正忙，请稍后重试')));
           res.resume();
           return;
         }
@@ -116,7 +127,7 @@ export async function remoteImageToSvgStreaming(
           res.on('data', (c) => chunks.push(c));
           res.on('end', () => {
             const body = Buffer.concat(chunks).toString('utf8');
-            reject(new Error(`SVG 服务错误 (${res.statusCode}): ${body.slice(0, 400)}`));
+            settle(() => reject(new Error(`SVG 服务错误 (${res.statusCode}): ${body.slice(0, 400)}`)));
           });
           return;
         }
@@ -138,7 +149,8 @@ export async function remoteImageToSvgStreaming(
               if (ev.event === 'partial' && typeof ev.svg === 'string') {
                 onPartial?.({ svg: ev.svg, chars: Number(ev.chars) || ev.svg.length });
               } else if (ev.event === 'ping') {
-                // keepalive from GPU service; ignore
+                // keepalive — still counts as liveness via partial watcher on client
+                onPartial?.({ svg: '', chars: Number(ev.chars) || 0 });
               } else if (ev.event === 'done' && typeof ev.svg === 'string') {
                 finalSvg = ev.svg;
               } else if (ev.event === 'error') {
@@ -151,34 +163,51 @@ export async function remoteImageToSvgStreaming(
         });
         res.on('end', () => {
           if (streamError) {
-            reject(new Error(`SVG 服务错误: ${streamError.slice(0, 400)}`));
+            const errText = streamError;
+            settle(() => reject(new Error(`SVG 服务错误: ${errText.slice(0, 400)}`)));
             return;
           }
-          if (finalSvg && /<svg\b/i.test(finalSvg)) {
-            resolve(finalSvg);
+          if (finalSvg && /<svg\b/i.test(finalSvg) && /<\/svg>/i.test(finalSvg)) {
+            settle(() => resolve(finalSvg!));
             return;
           }
-          // Fallback: non-stream plain SVG body (legacy)
-          if (buf && /<svg\b/i.test(buf)) {
-            resolve(buf);
+          if (buf && /<svg\b/i.test(buf) && /<\/svg>/i.test(buf)) {
+            settle(() => resolve(buf));
             return;
           }
-          reject(new Error('SVG 服务返回内容无效'));
+          settle(() => reject(new Error(
+            finalSvg || buf
+              ? 'Incomplete SVG：模型输出未闭合，将自动重试'
+              : 'SVG 服务返回内容无效',
+          )));
         });
-        res.on('error', reject);
+        res.on('error', (e) => settle(() => reject(e)));
       },
     );
 
+    const onAbort = () => {
+      req.destroy();
+      settle(() => reject(new Error('生成停滞：长时间无有效进度，已中止以便重试')));
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('SVG 推理超时，请缩小图片复杂度后重试'));
+      settle(() => reject(new Error('SVG 推理超时，请缩小图片复杂度后重试')));
     });
     req.on('error', (e: any) => {
       if (e?.code === 'ECONNREFUSED') {
-        reject(new Error('SVG 服务不可用：请确认 gpu05 服务已启动，或隧道已接通'));
+        settle(() => reject(new Error('SVG 服务不可用：请确认 gpu05 服务已启动，或隧道已接通')));
         return;
       }
-      reject(e);
+      if (e?.code === 'ECONNRESET' && signal?.aborted) {
+        settle(() => reject(new Error('生成停滞：长时间无有效进度，已中止以便重试')));
+        return;
+      }
+      settle(() => reject(e));
     });
 
     form.pipe(req);

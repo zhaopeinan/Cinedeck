@@ -509,12 +509,26 @@ export function initDatabase(dbPath?: string): Database.Database {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       started_at TEXT,
-      finished_at TEXT
+      finished_at TEXT,
+      version_count INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER
     );
   `);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_user ON svg_jobs(user_id);`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_status ON svg_jobs(status);`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_created ON svg_jobs(created_at DESC);`);
+  {
+    const svgCols = db.prepare('PRAGMA table_info(svg_jobs)').all() as any[];
+    if (!svgCols.find((c) => c.name === 'version_count')) {
+      db.exec('ALTER TABLE svg_jobs ADD COLUMN version_count INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!svgCols.find((c) => c.name === 'duration_ms')) {
+      db.exec('ALTER TABLE svg_jobs ADD COLUMN duration_ms INTEGER');
+    }
+    if (!svgCols.find((c) => c.name === 'attempt_count')) {
+      db.exec('ALTER TABLE svg_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0');
+    }
+  }
 
   // Open platform API keys (external access to TTS / Avatar)
   db.exec(`

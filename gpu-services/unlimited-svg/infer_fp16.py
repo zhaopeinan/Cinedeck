@@ -116,7 +116,11 @@ def ensure_model(model_dir: Path | None = None):
             from transformers import TextIteratorStreamer
 
             streamer = TextIteratorStreamer(
-                tokenizer, skip_prompt=True, skip_special_tokens=False
+                tokenizer,
+                skip_prompt=True,
+                skip_special_tokens=False,
+                # If the consumer stops (degen abort), timed put unblocks generate.
+                timeout=2.0,
             )
             kwargs["streamer"] = streamer
             holder: dict = {}
@@ -130,9 +134,20 @@ def ensure_model(model_dir: Path | None = None):
             last_t = 0.0
             last_chars = 0
             stop_str = "<｜end▁of▁sentence｜>"
+            degen_err: str | None = None
             try:
                 for piece in streamer:
                     raw += piece
+                    # Abort early when the model collapses into empty path spam
+                    # (previously burned 20–60+ minutes then failed Incomplete SVG).
+                    if len(raw) > 8000:
+                        tail = raw[-4000:]
+                        if tail.count("M0 0H0") >= 40 or tail.count("M0 0V0") >= 40:
+                            degen_err = (
+                                "SVG generation degenerated into empty path loop "
+                                f"(chars={len(raw)}); aborting for retry"
+                            )
+                            break
                     now = time.time()
                     if (
                         now - last_t >= PARTIAL_INTERVAL_SEC
@@ -152,7 +167,12 @@ def ensure_model(model_dir: Path | None = None):
                         last_t = now
                         last_chars = len(raw)
             finally:
-                th.join()
+                # Bound join so a stopped consumer cannot hang the worker forever.
+                th.join(timeout=120)
+
+            if degen_err:
+                _persist_raw(raw, failed=True)
+                raise RuntimeError(degen_err)
 
             # Final partial if useful
             cleaned = raw
