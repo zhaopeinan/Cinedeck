@@ -41,9 +41,14 @@ services:
       - AVATAR_STOP_ITRANS=1
       - HYPERFRAMES_IMAGE=ppt-audio-hyperframes:latest
       - HYPERFRAMES_DATA_HOST=/var/lib/docker/volumes/ppt_audio_app-data/_data
+      # Unlimited-SVG：宿主机 systemd 隧道 unlimited-svg-tunnel → gpu05:18186
+      - UNLIMITED_SVG_BASE_URL=http://host.docker.internal:18186
+      - UNLIMITED_SVG_TIMEOUT_MS=18000000
       # Enable NVENC inside container (encode + CUDA driver libs)
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     deploy:
       resources:
         reservations:

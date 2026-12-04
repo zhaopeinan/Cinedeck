@@ -9,8 +9,8 @@ import https from 'https';
 import path from 'path';
 
 const DEFAULT_BASE = process.env.UNLIMITED_SVG_BASE_URL || 'http://127.0.0.1:18186';
-/** Complex longshots often need >15min; keep aligned with GPU max tokens. */
-const TIMEOUT_MS = Number(process.env.UNLIMITED_SVG_TIMEOUT_MS || 45 * 60 * 1000);
+/** Complex longshots can run a long time; default 5h, overridable via env. */
+const TIMEOUT_MS = Number(process.env.UNLIMITED_SVG_TIMEOUT_MS || 5 * 60 * 60 * 1000);
 
 export function getUnlimitedSvgBaseUrl(): string {
   return (process.env.UNLIMITED_SVG_BASE_URL || DEFAULT_BASE).replace(/\/$/, '');
