@@ -13,6 +13,7 @@ import {
   requestCancelExplainExportJob,
 } from '../services/explainExportQueue';
 import { VoiceTtsJobService } from '../services/voiceTtsJobService';
+import { SvgJobService } from '../services/svgJobService';
 import { AccessControl, type AccessOpts } from '../services/accessControl';
 import { ProjectService } from '../services/projectService';
 
@@ -28,6 +29,7 @@ export function createJobsRouter(
     explainJobs?: ExplainJobService;
     voiceTtsJobs?: VoiceTtsJobService;
     projectService?: ProjectService;
+    svgJobs?: SvgJobService;
   },
   accessControl?: AccessControl,
 ): Router {
@@ -135,6 +137,10 @@ export function createJobsRouter(
       if (!kind && deps.voiceTtsJobs) {
         const t = deps.voiceTtsJobs.getOwned(rawId, userId, opts);
         if (t) kind = 'voice_tts';
+      }
+      if (!kind && deps.svgJobs) {
+        const s = deps.svgJobs.getOwned(rawId, userId, opts);
+        if (s) kind = 'svg';
       }
     }
 
@@ -279,6 +285,25 @@ export function createJobsRouter(
             });
           }
           const updated = deps.voiceTtsJobs.updateStatus(id, { status: 'cancelled' });
+          return res.json({ success: true, data: { id, kind, status: updated?.status }, error: null });
+        }
+        case 'svg': {
+          if (!deps.svgJobs) {
+            return res.status(400).json({
+              success: false,
+              data: null,
+              error: { code: 'JOB_NO_CANCEL', message: '矢量任务取消不可用' },
+            });
+          }
+          const job = deps.svgJobs.getOwned(id, userId, opts);
+          if (!job) {
+            return res.status(404).json({
+              success: false,
+              data: null,
+              error: { code: '404', message: '任务不存在' },
+            });
+          }
+          const updated = deps.svgJobs.cancel(id);
           return res.json({ success: true, data: { id, kind, status: updated?.status }, error: null });
         }
         default:

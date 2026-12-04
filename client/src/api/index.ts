@@ -834,7 +834,8 @@ export type UnifiedJobKind =
   | 'hyperframe'
   | 'explain'
   | 'explain_export'
-  | 'explain_batch';
+  | 'explain_batch'
+  | 'svg';
 
 /** 讲解动画（风格技能产品化） */
 export type ExplainGenSettings = {
@@ -995,4 +996,30 @@ export const jobsApi = {
     apiClient.post<ApiResponse<any>>(`/jobs/${encodeURIComponent(id)}/cancel`, kind ? { kind } : {}, {
       params: kind ? { kind } : undefined,
     }),
+};
+
+/** Unlimited-SVG 矢量工坊 */
+export const svgApi = {
+  health: () => apiClient.get<ApiResponse<{
+    ok: boolean;
+    cuda?: boolean;
+    device?: string | null;
+    modelLoaded?: boolean;
+    busy?: boolean;
+    detail?: string;
+  }>>('/svg/health'),
+  listJobs: () => apiClient.get<ApiResponse<{ jobs: any[]; hasRunning: boolean }>>('/svg/jobs'),
+  getJob: (id: string) => apiClient.get<ApiResponse<any>>(`/svg/jobs/${id}`),
+  createImageJob: (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return apiClient.post<ApiResponse<any>>('/svg/jobs', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    });
+  },
+  createTextJob: (prompt: string) =>
+    apiClient.post<ApiResponse<any>>('/svg/jobs', { mode: 'text', prompt }, { timeout: 60000 }),
+  cancel: (id: string) => apiClient.post<ApiResponse<any>>(`/svg/jobs/${id}/cancel`),
+  resultUrl: (id: string) => withToken(`/api/v1/svg/jobs/${id}/result.svg`),
 };

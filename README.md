@@ -56,9 +56,28 @@ python3 -m pip install --break-system-packages python-pptx pdf2image Pillow
 
 `pdf2image` 仍然依赖 Poppler。没装这个 Python 包时，API 会改用 `pdftoppm`。
 
-Avatar lip-sync, HyperFrames rendering, and GPU encoding are separate services. The app starts without them. Those screens report the service as unavailable until you attach it.
+Avatar lip-sync, HyperFrames rendering, GPU encoding, and Unlimited-SVG are separate services. The app starts without them. Those screens report the service as unavailable until you attach it.
 
-数字人口型、HyperFrames 渲染和 GPU 编码是另外的服务。不接它们，应用本身也能启动；对应页面会显示服务不可用。
+数字人口型、HyperFrames 渲染、GPU 编码和矢量工坊（Unlimited-SVG）是另外的服务。不接它们，应用本身也能启动；对应页面会显示服务不可用。
+
+### Optional: Unlimited-SVG (矢量工坊)
+
+Deploy the GPU service on **gpu05 GPU 6** only:
+
+```bash
+./gpu-services/unlimited-svg/deploy.sh
+```
+
+On the laptop, forward the port and point the API at it:
+
+```bash
+ssh -N -L 18186:127.0.0.1:18186 gpu05
+export UNLIMITED_SVG_BASE_URL=http://127.0.0.1:18186
+```
+
+Open **矢量工坊** at `/svg-studio` (image or text → SVG). Jobs appear in the task center.
+
+在 gpu05 **仅 GPU 6** 上部署推理服务（见上）。本机用 SSH 转发 `18186`，设置 `UNLIMITED_SVG_BASE_URL` 后即可在「矢量工坊」使用。
 
 ## Run it locally
 

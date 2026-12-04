@@ -11,9 +11,11 @@ data/
 
 # Local scratch, model caches, smoke tests, and personal media
 .tmp*
+.cache/
 smoke_out/
 zhangbing/
 reference_system_screenshot/
+gpu-services/unlimited-svg/wheels/
 
 # Cloned on first API start; not part of this repository
 /voicebox/

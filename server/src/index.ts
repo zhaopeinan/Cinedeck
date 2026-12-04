@@ -57,6 +57,9 @@ import { initExplainBatchPipeline } from './services/explainBatchWorker';
 import { createExplainRouter } from './routes/explain';
 import { initExplainExportQueue } from './services/explainExportQueue';
 import { VoiceTtsJobService } from './services/voiceTtsJobService';
+import { SvgJobService } from './services/svgJobService';
+import { initSvgWorker, pumpSvgQueue } from './services/svgWorker';
+import { createSvgRouter } from './routes/svg';
 
 const PORT = process.env.PORT || 3001;
 
@@ -101,6 +104,7 @@ async function main() {
   const hyperframeJobs = new HyperframeJobService(db);
   const dialogueJobs = new DialogueJobService(db);
   const voiceTtsJobs = new VoiceTtsJobService(db);
+  const svgJobs = new SvgJobService(db);
   const explainJobs = new ExplainJobService(db);
   const explainBatches = new ExplainBatchService(db);
   const explainGenSettings = new ExplainGenSettingsService(db);
@@ -153,6 +157,7 @@ async function main() {
   app.use('/api/v1/transcribe', authRequired, createTranscribeRouter(transcribeJobs, accessControl));
   app.use('/api/v1/hyperframe', authRequired, createHyperframeRouter(hyperframeJobs, projectService, accessControl));
   app.use('/api/v1/explain', authRequired, createExplainRouter(explainJobs, llmService, explainGenSettings, explainBatches, accessControl));
+  app.use('/api/v1/svg', authRequired, createSvgRouter(svgJobs, accessControl));
   app.use('/api/v1/workers', createWorkerRouter()); // workers use their own auth (API key)
 
   initMoocPipeline({
@@ -191,15 +196,17 @@ async function main() {
     genSettings: explainGenSettings,
   });
   initExplainExportQueue(explainJobs);
+  initSvgWorker(svgJobs, llmService);
+  pumpSvgQueue();
 
   // System status (GPU etc.) — any logged-in user
   app.use('/api/v1/system', authRequired, createSystemRouter());
 
   // Unified job list / task center
-  const jobRegistry = new JobRegistry({ db, projectService, videoComposer, voiceTtsJobs, explainBatches });
+  const jobRegistry = new JobRegistry({ db, projectService, videoComposer, voiceTtsJobs, explainBatches, svgJobs });
   app.use('/api/v1/jobs', authRequired, createJobsRouter(
     jobRegistry,
-    { dialogueJobs, moocJobs, explainJobs, voiceTtsJobs, projectService },
+    { dialogueJobs, moocJobs, explainJobs, voiceTtsJobs, projectService, svgJobs },
     accessControl,
   ));
 

@@ -492,6 +492,30 @@ export function initDatabase(dbPath?: string): Database.Database {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_voice_tts_jobs_status ON voice_tts_jobs(status);`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_voice_tts_jobs_created ON voice_tts_jobs(created_at DESC);`);
 
+  // Unlimited-SVG：图/文转矢量
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS svg_jobs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'image',
+      title TEXT NOT NULL DEFAULT '',
+      prompt TEXT,
+      source_path TEXT,
+      result_svg_path TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      progress REAL NOT NULL DEFAULT 0,
+      message TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_user ON svg_jobs(user_id);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_status ON svg_jobs(status);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_svg_jobs_created ON svg_jobs(created_at DESC);`);
+
   // Open platform API keys (external access to TTS / Avatar)
   db.exec(`
     CREATE TABLE IF NOT EXISTS open_api_keys (

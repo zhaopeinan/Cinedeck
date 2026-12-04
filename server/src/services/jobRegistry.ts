@@ -25,6 +25,7 @@ import {
 } from './explainExportQueue';
 import type { VoiceTtsJobService } from './voiceTtsJobService';
 import type { ExplainBatchService } from './explainBatchService';
+import type { SvgJobService } from './svgJobService';
 
 export type JobKind =
   | 'tts_dubbing'
@@ -39,7 +40,8 @@ export type JobKind =
   | 'explain'
   | 'explain_export'
   | 'explain_batch'
-  | 'voice_tts';
+  | 'voice_tts'
+  | 'svg';
 
 export type UnifiedJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -124,6 +126,7 @@ export interface JobRegistryDeps {
   videoComposer: VideoComposerService;
   voiceTtsJobs?: VoiceTtsJobService;
   explainBatches?: ExplainBatchService;
+  svgJobs?: SvgJobService;
 }
 
 
@@ -156,6 +159,7 @@ export class JobRegistry {
     items.push(...this.fromHyperframe(ids));
     items.push(...this.fromDialogue(ids));
     items.push(...this.fromVoiceTts(ids));
+    items.push(...this.fromSvg(ids));
     items.push(...this.fromAvatar(ids));
     items.push(...this.fromCompose(ids));
     items.push(...this.fromExplainBatch(ids));
@@ -438,6 +442,39 @@ export class JobRegistry {
         finishedAt: r.finished_at || r.finishedAt || null,
         href: '/voice-factory',
         cancellable: status === 'queued' || status === 'running',
+      };
+    });
+  }
+
+  private fromSvg(ownerIds: string[]): UnifiedJob[] {
+    const { sql, params } = ownerInSql(ownerIds);
+    const rows = this.deps.svgJobs?.listForUser(ownerIds, 40)
+      || (this.deps.db.prepare(
+        `SELECT * FROM svg_jobs WHERE user_id IN (${sql}) ORDER BY created_at DESC LIMIT 40`,
+      ).all(...params) as any[]);
+
+    const allQueued = this.deps.db
+      .prepare(`SELECT id, status, created_at FROM svg_jobs WHERE status IN ('queued','running')`)
+      .all() as Array<{ id: string; status: string; created_at: string }>;
+
+    return rows.map((r: any) => {
+      const status = mapDbStatus(r.status);
+      const mode = r.mode === 'text' ? '文字' : '图片';
+      return {
+        id: r.id,
+        kind: 'svg' as const,
+        title: `矢量 · ${mode} · ${String(r.title || r.id).slice(0, 28)}`,
+        status,
+        progress: Number(r.progress) || (status === 'completed' ? 100 : status === 'running' ? 40 : 5),
+        message: status === 'failed' ? (r.error || r.message || '失败') : (r.message || null),
+        queuePosition: status === 'queued' ? queuePosAmong(allQueued, r.id) : null,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        startedAt: r.started_at,
+        finishedAt: r.finished_at,
+        href: `/svg-studio?job=${r.id}`,
+        cancellable: status === 'queued' || status === 'running',
+        ownerUserId: r.user_id,
       };
     });
   }

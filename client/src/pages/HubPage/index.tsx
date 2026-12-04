@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Button, Card, Col, Row, Typography, Space, Divider } from 'antd';
 import {
   FilePptOutlined, RocketOutlined, UserOutlined, AudioOutlined,
-  FileTextOutlined, ExperimentOutlined, FormOutlined,
+  FileTextOutlined, ExperimentOutlined, FormOutlined, BorderOuterOutlined,
 } from '@ant-design/icons';
 
 const { Title, Text, Paragraph } = Typography;
@@ -119,6 +119,14 @@ const HubPage: React.FC = () => {
       path: '/transcribe',
       icon: <FileTextOutlined />,
       accent: '#d46b08',
+    },
+    {
+      key: 'svg-studio',
+      title: '矢量工坊',
+      desc: '图片或文字转可编辑 SVG（架构图、流程图等），后台异步生成可下载。',
+      path: '/svg-studio',
+      icon: <BorderOuterOutlined />,
+      accent: '#08979c',
     },
   ];
 
