@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Alert, Button, Card, Col, Input, List, Progress, Row, Space, Tabs, Tag,
+  Alert, Button, Card, Col, Input, List, Popconfirm, Progress, Row, Space, Tabs, Tag,
   Typography, Upload, message,
 } from 'antd';
 import {
-  ArrowLeftOutlined, CloudUploadOutlined, DownloadOutlined, FileImageOutlined,
+  ArrowLeftOutlined, CloudUploadOutlined, DeleteOutlined, DownloadOutlined, FileImageOutlined,
   RedoOutlined, ReloadOutlined, StopOutlined,
 } from '@ant-design/icons';
 import { svgApi } from '../../api';
@@ -82,6 +82,7 @@ const SvgStudioPage: React.FC = () => {
   const [activeId, setActiveId] = useState<string | null>(params.get('job'));
   const [submitting, setSubmitting] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
   const [health, setHealth] = useState<{ ok: boolean; detail?: string; device?: string | null } | null>(null);
   const pollRef = useRef<number | null>(null);
@@ -182,6 +183,21 @@ const SvgStudioPage: React.FC = () => {
     await svgApi.cancel(id);
     message.info('已取消');
     await loadJobs();
+  };
+
+  const deleteJob = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await svgApi.remove(id);
+      message.success('已删除任务及文件');
+      if (activeId === id) setActiveId(null);
+      setJobs((prev) => prev.filter((j) => j.id !== id));
+      await loadJobs();
+    } catch (e: any) {
+      message.error(e?.response?.data?.error?.message || e?.message || '删除失败');
+    } finally {
+      setDeletingId(null);
+    }
   };
 
   const retryJob = async (job: SvgJob) => {
@@ -505,6 +521,24 @@ const SvgStudioPage: React.FC = () => {
                     {active.status === 'completed' ? '（保留旧版本）' : ''}
                   </Button>
                 )}
+
+                <Popconfirm
+                  title="删除此任务？"
+                  description="将同时删除源文件、中间预览与全部版本结果，且不可恢复。"
+                  okText="删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => void deleteJob(active.id)}
+                >
+                  <Button
+                    danger
+                    icon={<DeleteOutlined />}
+                    loading={deletingId === active.id}
+                    block
+                  >
+                    删除任务
+                  </Button>
+                </Popconfirm>
               </Space>
             )}
           </Card>
@@ -555,6 +589,25 @@ const SvgStudioPage: React.FC = () => {
                     取消
                   </Button>
                 ) : null,
+                <Popconfirm
+                  key="delete"
+                  title="删除此任务及全部文件？"
+                  okText="删除"
+                  cancelText="取消"
+                  okButtonProps={{ danger: true }}
+                  onConfirm={() => void deleteJob(item.id)}
+                >
+                  <Button
+                    type="link"
+                    danger
+                    size="small"
+                    icon={<DeleteOutlined />}
+                    loading={deletingId === item.id}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    删除
+                  </Button>
+                </Popconfirm>,
               ].filter(Boolean) as any}
             >
               <List.Item.Meta

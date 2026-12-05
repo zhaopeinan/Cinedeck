@@ -412,6 +412,30 @@ export class SvgJobService {
     });
   }
 
+  /** Delete DB row and remove the job work directory (source / preview / versions). */
+  remove(id: string): boolean {
+    const cur = this.get(id);
+    if (!cur) return false;
+    this.db.prepare(`DELETE FROM svg_jobs WHERE id = ?`).run(id);
+    const dir = path.join(SVG_JOB_DIR, id);
+    try {
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch (e) {
+      console.warn(`[svgJob] failed to remove work dir ${dir}`, e);
+    }
+    // Also remove source_path if it somehow lived outside the work dir
+    if (cur.source_path && !cur.source_path.startsWith(dir) && fs.existsSync(cur.source_path)) {
+      try {
+        fs.unlinkSync(cur.source_path);
+      } catch {
+        // ignore
+      }
+    }
+    return true;
+  }
+
   /**
    * Retry failed/cancelled, or regenerate completed.
    * Keeps existing version files; next success appends a new version.

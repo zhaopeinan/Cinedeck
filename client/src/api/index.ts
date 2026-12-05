@@ -1021,5 +1021,11 @@ export const svgApi = {
   createTextJob: (prompt: string) =>
     apiClient.post<ApiResponse<any>>('/svg/jobs', { mode: 'text', prompt }, { timeout: 60000 }),
   cancel: (id: string) => apiClient.post<ApiResponse<any>>(`/svg/jobs/${id}/cancel`),
+  retry: (id: string) => apiClient.post<ApiResponse<any>>(`/svg/jobs/${id}/retry`),
+  remove: (id: string) => apiClient.delete<ApiResponse<{ id: string; deleted: boolean }>>(`/svg/jobs/${id}`),
   resultUrl: (id: string) => withToken(`/api/v1/svg/jobs/${id}/result.svg`),
+  previewUrl: (id: string, bust?: string | number) =>
+    withToken(`/api/v1/svg/jobs/${id}/preview.svg${bust != null ? `?t=${encodeURIComponent(String(bust))}` : ''}`),
+  versionUrl: (id: string, version: number) =>
+    withToken(`/api/v1/svg/jobs/${id}/versions/${version}.svg`),
 };

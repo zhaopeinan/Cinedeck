@@ -83,6 +83,18 @@ function requeueOrFail(row: SvgJobRow, reason: string): void {
   });
 }
 
+/** Abort in-flight HTTP stream for a job (cancel / delete). */
+export function abortSvgJob(jobId: string): void {
+  const ctrl = jobControls.get(jobId);
+  if (ctrl) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function initSvgWorker(jobs: SvgJobService, llm?: LlmService | null) {
   jobsRef = jobs;
   llmRef = llm || null;
