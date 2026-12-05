@@ -114,6 +114,8 @@ export function initSvgWorker(jobs: SvgJobService, llm?: LlmService | null) {
     watchdogTimer = setInterval(() => {
       try {
         stallWatchdog();
+        // Keep draining the queue whenever GPUs free up (dual-card parallel).
+        pumpSvgQueue();
       } catch (e) {
         console.warn('[svgWorker] watchdog error', e);
       }

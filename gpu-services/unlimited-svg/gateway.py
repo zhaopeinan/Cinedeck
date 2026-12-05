@@ -89,6 +89,56 @@ def _kill_proc(proc: Optional[subprocess.Popen]) -> None:
             pass
 
 
+def _kill_port(port: int) -> None:
+    """Ensure nothing is left listening on a worker port (avoids ghost workers)."""
+    try:
+        out = subprocess.check_output(
+            ["bash", "-lc", f"ss -lptn 'sport = :{port}' || true"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        out = ""
+    import re as _re
+    for m in _re.finditer(r"pid=(\d+)", out):
+        pid = int(m.group(1))
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    time.sleep(1)
+    try:
+        out2 = subprocess.check_output(
+            ["bash", "-lc", f"ss -lptn 'sport = :{port}' || true"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        out2 = ""
+    for m in _re.finditer(r"pid=(\d+)", out2):
+        pid = int(m.group(1))
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def _sync_busy_from_health(w: Worker) -> bool:
+    """Refresh gateway busy flag from the worker process (source of truth)."""
+    try:
+        r = requests.get(_worker_url(w), timeout=2)
+        data = r.json() if r.status_code == 200 else {}
+        is_busy = bool(data.get("busy") or (data.get("inflight") or 0) > 0)
+        # Only clear sticky busy when worker reports idle; never trust only local flag.
+        w.busy = is_busy or w.lock.locked()
+        return w.busy
+    except Exception:
+        # Unreachable worker: treat as not schedulable
+        return True
+
+
 def _spawn_worker(gpu: int) -> Worker:
     port = worker_base_port() + gpu
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -141,9 +191,10 @@ def _wait_worker_ready(w: Worker, timeout: float = WORKER_BOOT_TIMEOUT) -> bool:
 def _stop_worker(gpu: int) -> None:
     with _workers_guard:
         w = _workers.pop(gpu, None)
-    if not w:
-        return
-    _kill_proc(w.proc)
+    port = worker_base_port() + gpu
+    if w:
+        _kill_proc(w.proc)
+    _kill_port(port)
 
 
 def _eligible_gpus() -> List[int]:
@@ -160,6 +211,11 @@ def _eligible_gpus() -> List[int]:
                 continue
         if g.memory_free_mb >= need:
             out.append(g.index)
+            continue
+        # Free is low but may be our ghost worker VRAM — reclaimable if port is ours
+        # and no huge foreign tenant (Maya ~26GB+). Allow retry spawn after reclaim.
+        if g.memory_used_mb < 24000 and (g.memory_free_mb + g.memory_used_mb) >= need:
+            out.append(g.index)
     return out
 
 
@@ -170,46 +226,66 @@ def reconcile_once() -> None:
     with _workers_guard:
         existing = dict(_workers)
 
-    # Reap dead
+    # Reap dead / half-dead
     for gpu, w in list(existing.items()):
-        if w.proc and w.proc.poll() is not None:
-            w.ready = False
+        alive = w.proc and w.proc.poll() is None
+        if not alive:
+            print(f"[gateway] reaping dead worker GPU {gpu}", flush=True)
             _stop_worker(gpu)
             existing.pop(gpu, None)
+            continue
+        if w.ready:
+            # Heal sticky busy from worker health periodically
+            _sync_busy_from_health(w)
 
     # Start missing
     for gpu in sorted(wanted):
-        if gpu in existing and existing[gpu].ready:
+        cur = existing.get(gpu)
+        if cur and cur.ready and cur.proc and cur.proc.poll() is None:
             continue
-        if gpu in existing and existing[gpu].proc and existing[gpu].proc.poll() is None:
-            # still booting
-            if not existing[gpu].ready:
-                ok = _wait_worker_ready(existing[gpu], timeout=30)
-                if not ok and existing[gpu].proc and existing[gpu].proc.poll() is not None:
-                    _stop_worker(gpu)
-            continue
+        if cur and cur.proc and cur.proc.poll() is None and not cur.ready:
+            # Still booting — never kill until full boot budget is exhausted.
+            # (Model load is often 1–3 minutes; a short wait here caused GPU7 thrashing.)
+            age = time.time() - cur.started_at
+            if age < WORKER_BOOT_TIMEOUT:
+                print(
+                    f"[gateway] GPU {gpu} still booting ({int(age)}s/{int(WORKER_BOOT_TIMEOUT)}s)",
+                    flush=True,
+                )
+                # Opportunistic ready probe without blocking the other GPUs too long
+                if _wait_worker_ready(cur, timeout=min(15.0, WORKER_BOOT_TIMEOUT - age)):
+                    print(f"[gateway] worker GPU {gpu} became ready", flush=True)
+                continue
+            print(f"[gateway] boot timeout GPU {gpu} after {int(age)}s, replacing", flush=True)
+            _stop_worker(gpu)
+            existing.pop(gpu, None)
+
+        # Always clear port before spawn to avoid duplicate workers on same GPU
+        if gpu in existing:
+            _stop_worker(gpu)
+            existing.pop(gpu, None)
+        else:
+            _kill_port(worker_base_port() + gpu)
 
         print(f"[gateway] spawning worker on GPU {gpu}", flush=True)
         w = _spawn_worker(gpu)
         with _workers_guard:
             _workers[gpu] = w
-        ok = _wait_worker_ready(w)
-        if not ok:
-            print(f"[gateway] worker GPU {gpu} failed to become ready", flush=True)
-            _stop_worker(gpu)
-        else:
+        existing[gpu] = w
+        # Non-blocking initial probe; full readiness happens across reconcile cycles
+        if _wait_worker_ready(w, timeout=20):
             print(f"[gateway] worker GPU {gpu} ready on :{w.port}", flush=True)
+        else:
+            print(f"[gateway] worker GPU {gpu} loading in background on :{w.port}", flush=True)
 
     # Optional: stop workers on GPUs no longer wanted AND idle
-    # (e.g. allowlist changed). Do not stop just because free_mb dropped —
-    # that is our own model.
     with _workers_guard:
         current = list(_workers.keys())
     allow = allowlist()
     for gpu in current:
         if allow is not None and gpu not in allow:
             w = _workers.get(gpu)
-            if w and not w.busy:
+            if w and not _sync_busy_from_health(w):
                 print(f"[gateway] stopping worker GPU {gpu} (not in allowlist)", flush=True)
                 _stop_worker(gpu)
 
@@ -227,25 +303,19 @@ def _reconcile_loop() -> None:
 def _pick_idle_worker() -> Optional[Worker]:
     with _workers_guard:
         ready = [w for w in _workers.values() if w.ready and w.proc and w.proc.poll() is None]
-    # Prefer currently idle; refresh busy from worker health when unsure
     idle: List[Worker] = []
     for w in ready:
-        if w.busy:
+        # Always refresh from worker health — local busy can stick after stream abort.
+        if w.lock.locked():
             continue
-        try:
-            r = requests.get(_worker_url(w), timeout=2)
-            data = r.json() if r.status_code == 200 else {}
-            if data.get("busy") or (data.get("inflight") or 0) > 0:
-                w.busy = True
-                continue
-            w.busy = False
-            idle.append(w)
-        except Exception:
+        busy = _sync_busy_from_health(w)
+        if busy:
             continue
+        idle.append(w)
     if not idle:
         return None
-    # Least recently started first → spread across cards
-    idle.sort(key=lambda x: x.started_at)
+    # Spread across cards: prefer lower recent use (started_at as weak proxy)
+    idle.sort(key=lambda x: (x.last_ms or 0, x.started_at))
     return idle[0]
 
 
@@ -263,7 +333,10 @@ def _snapshot() -> dict:
             wh = r.json() if r.status_code == 200 else None
         except Exception:
             wh = None
-        is_busy = bool(w.busy or (wh and (wh.get("busy") or (wh.get("inflight") or 0) > 0)))
+        health_busy = bool(wh and (wh.get("busy") or (wh.get("inflight") or 0) > 0))
+        is_busy = bool(w.lock.locked() or health_busy)
+        # Keep gateway flag in sync with reality for scheduling
+        w.busy = is_busy
         if w.ready and not is_busy:
             idle += 1
         if is_busy:
