@@ -5,7 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import { SvgJobService, jobWorkDir, type SvgJobRow } from './svgJobService';
-import { checkSvgRemoteHealth, remoteImageToSvgStreaming } from './svgRemoteClient';
+import { checkSvgRemoteHealth, forceSvgRemoteIdle, remoteImageToSvgStreaming } from './svgRemoteClient';
 import { rasterizeTextPrompt } from './svgTextRaster';
 import { mapPool, mergeTileSvgs, splitImageToQuadrants } from './svgComplexTiles';
 import type { LlmService } from './llmService';
@@ -30,6 +30,10 @@ const MAX_ATTEMPTS = Math.max(1, Number(process.env.UNLIMITED_SVG_MAX_ATTEMPTS |
 /** No char progress for this long ⇒ stall (abort + retry). */
 const STALL_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_STALL_MS || 2 * 60 * 1000));
 const WATCHDOG_MS = 15_000;
+/** Cooldown between orphan GPU force_idle calls. */
+const ORPHAN_FORCE_COOLDOWN_MS = Math.max(20_000, Number(process.env.UNLIMITED_SVG_ORPHAN_FORCE_MS || 45_000));
+let lastOrphanForceAt = 0;
+let orphanForceInflight = false;
 
 /** Mid-gen SVG often only has <defs>; inject a visible placeholder so preview isn't a blank box. */
 function annotateDefsOnlyPreview(svg: string, rawChars = 0): string {
@@ -132,6 +136,7 @@ function stallWatchdog(): void {
   const jobs = jobsRef;
   if (!jobs) return;
   const now = Date.now();
+  let abortedLive = false;
   for (const row of jobs.listRunning()) {
     const ctrl = jobControls.get(row.id);
     const lastProgress = ctrl?.lastProgressAt ?? (Date.parse(row.updated_at || '') || 0);
@@ -140,10 +145,55 @@ function stallWatchdog(): void {
     if (localRunning.has(row.id) && ctrl) {
       console.warn(`[svgWorker] stall abort ${row.id} (no progress ${Math.round((now - lastProgress) / 1000)}s)`);
       ctrl.abort();
+      abortedLive = true;
       continue;
     }
-    // Orphaned running row (no local worker)
+    // Orphaned running row (no local worker) — DB zombie
     requeueOrFail(row, `生成停滞：超过 ${Math.round(STALL_MS / 60000)} 分钟无进度更新`);
+  }
+  if (abortedLive) {
+    void clearOrphanRemoteWorkers('stall-abort');
+  }
+  // Local idle but remote workers still busy → GPU zombie blocking the queue
+  if (localRunning.size === 0 && jobs.countRunning() === 0) {
+    void clearOrphanRemoteWorkers('watchdog-idle');
+  }
+}
+
+async function clearOrphanRemoteWorkers(reason: string): Promise<void> {
+  const now = Date.now();
+  if (orphanForceInflight) return;
+  if (now - lastOrphanForceAt < ORPHAN_FORCE_COOLDOWN_MS) return;
+  orphanForceInflight = true;
+  lastOrphanForceAt = now;
+  try {
+    const health = await checkSvgRemoteHealth();
+    if (!health.ok || !health.gateway) return;
+    const busy = Number(health.workers_busy || 0);
+    const idle = Number(health.workers_idle || 0);
+    if (busy <= 0) return;
+    // Only force when we have nothing local running (true orphans), or after stall abort.
+    if (reason === 'watchdog-idle' && localRunning.size > 0) return;
+    console.warn(`[svgWorker] force_idle (${reason}): remote busy=${busy} idle=${idle}`);
+    const res = await forceSvgRemoteIdle();
+    console.warn(
+      `[svgWorker] force_idle done ok=${res.ok} restarted=${JSON.stringify(res.restarted || [])} idle=${res.workers_idle}`,
+    );
+    const jobs = jobsRef;
+    if (jobs) {
+      for (const q of jobs.listQueued().slice(0, 8)) {
+        jobs.patch(q.id, {
+          message: res.ok
+            ? '已清理僵尸 GPU，等待 worker 就绪…'
+            : `等待空闲 GPU（清理失败：${(res.detail || '').slice(0, 80)}）`,
+        });
+      }
+    }
+    setTimeout(() => pumpSvgQueue(), 3000);
+  } catch (e: any) {
+    console.warn('[svgWorker] force_idle error', e?.message || e);
+  } finally {
+    orphanForceInflight = false;
   }
 }
 
@@ -160,10 +210,17 @@ async function fillQueue(): Promise<void> {
   if (!jobs) return;
 
   let idleSlots = 1;
+  let healthBusy = 0;
+  let healthOk = true;
+  let healthDetail = '';
   try {
     const health = await checkSvgRemoteHealth();
-    if (!health.ok) return;
-    if (typeof health.workers_idle === 'number' && health.gateway) {
+    healthOk = !!health.ok;
+    healthBusy = Number(health.workers_busy || 0);
+    healthDetail = health.detail || '';
+    if (!health.ok) {
+      idleSlots = 0;
+    } else if (typeof health.workers_idle === 'number' && health.gateway) {
       idleSlots = Math.max(0, health.workers_idle);
     } else {
       idleSlots = health.busy ? 0 : 1;
@@ -171,9 +228,24 @@ async function fillQueue(): Promise<void> {
   } catch {
     idleSlots = jobs.countRunning() > 0 ? 0 : 1;
   }
-  if (idleSlots <= 0) return;
 
   const queued = jobs.listQueued();
+  if (idleSlots <= 0) {
+    // Surface why jobs sit in queue; trigger orphan cleanup when remote is stuck busy.
+    for (const q of queued.slice(0, 8)) {
+      const msg = !healthOk
+        ? `排队中：SVG 服务不可用${healthDetail ? `（${healthDetail.slice(0, 60)}）` : ''}`
+        : healthBusy > 0
+          ? `排队中：GPU worker 占用中（busy=${healthBusy}），正在检测/清理僵尸…`
+          : '排队中：等待空闲 GPU worker…';
+      if (q.message !== msg) jobs.patch(q.id, { message: msg });
+    }
+    if (healthOk && healthBusy > 0 && localRunning.size === 0 && jobs.countRunning() === 0) {
+      void clearOrphanRemoteWorkers('fill-queue-blocked');
+    }
+    return;
+  }
+
   let remaining = idleSlots;
   for (const job of queued) {
     if (remaining <= 0) break;

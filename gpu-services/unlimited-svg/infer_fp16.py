@@ -32,9 +32,24 @@ _tokenizer = None
 _model = None
 _loaded_dir: Path | None = None
 _partial_cb_local = threading.local()
+# Cooperative cancel for in-flight generate (client disconnect / stall abort).
+_cancel_event = threading.Event()
 
 PARTIAL_INTERVAL_SEC = float(os.environ.get("UNLIMITED_SVG_PARTIAL_SEC", "3"))
 PARTIAL_MIN_CHARS = int(os.environ.get("UNLIMITED_SVG_PARTIAL_MIN_CHARS", "600"))
+
+
+def request_cancel() -> None:
+    """Ask the active generate loop to stop consuming tokens ASAP."""
+    _cancel_event.set()
+
+
+def clear_cancel() -> None:
+    _cancel_event.clear()
+
+
+def cancel_requested() -> bool:
+    return _cancel_event.is_set()
 
 
 def flatten_alpha(image: Image.Image) -> Image.Image:
@@ -135,8 +150,14 @@ def ensure_model(model_dir: Path | None = None):
             last_chars = 0
             stop_str = "<｜end▁of▁sentence｜>"
             degen_err: str | None = None
+            cancel_err: str | None = None
             try:
                 for piece in streamer:
+                    if cancel_requested():
+                        cancel_err = (
+                            f"SVG generation cancelled (chars={len(raw)}); releasing worker"
+                        )
+                        break
                     raw += piece
                     # Abort early when the model collapses into empty path spam
                     # (previously burned 20–60+ minutes then failed Incomplete SVG).
@@ -168,7 +189,13 @@ def ensure_model(model_dir: Path | None = None):
                         last_chars = len(raw)
             finally:
                 # Bound join so a stopped consumer cannot hang the worker forever.
-                th.join(timeout=120)
+                # Cancelled runs use a short join; orphan CUDA work is reaped by
+                # gateway force_idle (worker process restart) if needed.
+                th.join(timeout=15 if (cancel_err or cancel_requested()) else 120)
+
+            if cancel_err:
+                _persist_raw(raw, failed=True)
+                raise RuntimeError(cancel_err)
 
             if degen_err:
                 _persist_raw(raw, failed=True)

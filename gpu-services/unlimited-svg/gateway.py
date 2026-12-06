@@ -45,6 +45,8 @@ SERVICE_DIR = Path(__file__).resolve().parent
 LOG_DIR = Path(os.environ.get("UNLIMITED_SVG_LOG_DIR", "/data/home/pnzhao/unlimited-svg/logs"))
 RECONCILE_SEC = float(os.environ.get("UNLIMITED_SVG_RECONCILE_SEC", "20"))
 WORKER_BOOT_TIMEOUT = float(os.environ.get("UNLIMITED_SVG_WORKER_BOOT_SEC", "600"))
+# Worker reports busy but gateway lock is free → orphan after client abort.
+ORPHAN_BUSY_SEC = float(os.environ.get("UNLIMITED_SVG_ORPHAN_BUSY_SEC", "60"))
 PRELOAD = os.environ.get("UNLIMITED_SVG_PRELOAD", "1") not in ("0", "false", "False")
 
 app = FastAPI(title="Unlimited-SVG Gateway", version="2.0.0")
@@ -60,6 +62,10 @@ class Worker:
     busy: bool = False
     last_ms: Optional[float] = None
     started_at: float = field(default_factory=time.time)
+    orphan_since: Optional[float] = None
+    # Thread-safe: True while gateway is proxying a live client request.
+    # Do NOT use asyncio.Lock.locked() from reconcile/force_idle threads.
+    proxy_active: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -73,20 +79,31 @@ def _worker_url(w: Worker, path: str = "/health") -> str:
     return f"http://127.0.0.1:{w.port}{path}"
 
 
-def _kill_proc(proc: Optional[subprocess.Popen]) -> None:
+def _kill_proc(proc: Optional[subprocess.Popen], *, hard: bool = False) -> None:
     if not proc or proc.poll() is not None:
         return
+    # Streaming uvicorn workers often ignore SIGTERM until the in-flight generate ends;
+    # for force_idle / orphan reap we go straight to process-group kill.
     try:
-        proc.send_signal(signal.SIGTERM)
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=8)
+        if hard:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.send_signal(signal.SIGTERM)
     except Exception:
         try:
             proc.kill()
         except Exception:
             pass
+    try:
+        proc.wait(timeout=3 if hard else 8)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def _kill_port(port: int) -> None:
@@ -125,18 +142,72 @@ def _kill_port(port: int) -> None:
             pass
 
 
-def _sync_busy_from_health(w: Worker) -> bool:
-    """Refresh gateway busy flag from the worker process (source of truth)."""
+def _worker_health_busy(w: Worker) -> bool:
+    """True when the worker process itself reports in-flight work."""
     try:
         r = requests.get(_worker_url(w), timeout=2)
         data = r.json() if r.status_code == 200 else {}
-        is_busy = bool(data.get("busy") or (data.get("inflight") or 0) > 0)
+        return bool(data.get("busy") or (data.get("inflight") or 0) > 0)
+    except Exception:
+        return True
+
+
+def _sync_busy_from_health(w: Worker) -> bool:
+    """Refresh gateway busy flag from the worker process (source of truth)."""
+    try:
+        is_busy = _worker_health_busy(w)
         # Only clear sticky busy when worker reports idle; never trust only local flag.
-        w.busy = is_busy or w.lock.locked()
+        w.busy = is_busy or w.proxy_active
         return w.busy
     except Exception:
         # Unreachable worker: treat as not schedulable
         return True
+
+
+def _restart_worker(gpu: int, reason: str) -> None:
+    print(f"[gateway] restarting worker GPU {gpu}: {reason}", flush=True)
+    _stop_worker(gpu)
+    w = _spawn_worker(gpu)
+    with _workers_guard:
+        _workers[gpu] = w
+    if _wait_worker_ready(w, timeout=20):
+        print(f"[gateway] worker GPU {gpu} ready on :{w.port}", flush=True)
+    else:
+        print(f"[gateway] worker GPU {gpu} loading in background on :{w.port}", flush=True)
+
+
+def force_idle_workers(*, force_all: bool = False) -> dict:
+    """
+    Clear zombie busy workers.
+
+    Orphan = worker health busy while gateway is NOT proxying a live client
+    (client aborted / stall retry closed the stream, but CUDA generate kept running).
+    force_all also restarts workers that currently have an active proxy.
+    """
+    restarted: List[int] = []
+    with _workers_guard:
+        workers = list(_workers.values())
+    for w in workers:
+        if not w.ready or not w.proc or w.proc.poll() is not None:
+            continue
+        held = bool(w.proxy_active)
+        health_busy = _worker_health_busy(w)
+        if held and not force_all:
+            continue
+        if not health_busy and not (force_all and held):
+            w.orphan_since = None
+            continue
+        # Ask cooperative cancel first (best-effort), then hard-restart process.
+        try:
+            requests.post(_worker_url(w, "/v1/force_idle"), timeout=3)
+        except Exception:
+            pass
+        _restart_worker(w.gpu, "force_idle orphan" if not force_all else "force_idle all")
+        restarted.append(w.gpu)
+    snap = _snapshot()
+    snap["restarted_gpus"] = restarted
+    snap["force_all"] = force_all
+    return snap
 
 
 def _spawn_worker(gpu: int) -> Worker:
@@ -188,12 +259,13 @@ def _wait_worker_ready(w: Worker, timeout: float = WORKER_BOOT_TIMEOUT) -> bool:
     return False
 
 
-def _stop_worker(gpu: int) -> None:
+def _stop_worker(gpu: int, *, hard: bool = True) -> None:
     with _workers_guard:
         w = _workers.pop(gpu, None)
     port = worker_base_port() + gpu
     if w:
-        _kill_proc(w.proc)
+        w.proxy_active = False
+        _kill_proc(w.proc, hard=hard)
     _kill_port(port)
 
 
@@ -237,6 +309,17 @@ def reconcile_once() -> None:
         if w.ready:
             # Heal sticky busy from worker health periodically
             _sync_busy_from_health(w)
+            # Auto-reap orphans: client gone, worker still generating
+            if (not w.proxy_active) and _worker_health_busy(w):
+                if w.orphan_since is None:
+                    w.orphan_since = time.time()
+                elif time.time() - w.orphan_since >= ORPHAN_BUSY_SEC:
+                    _restart_worker(w.gpu, f"orphan busy >={int(ORPHAN_BUSY_SEC)}s")
+                    with _workers_guard:
+                        existing[gpu] = _workers.get(gpu)
+                    continue
+            else:
+                w.orphan_since = None
 
     # Start missing
     for gpu in sorted(wanted):
@@ -306,7 +389,7 @@ def _pick_idle_worker() -> Optional[Worker]:
     idle: List[Worker] = []
     for w in ready:
         # Always refresh from worker health — local busy can stick after stream abort.
-        if w.lock.locked():
+        if w.proxy_active:
             continue
         busy = _sync_busy_from_health(w)
         if busy:
@@ -334,7 +417,7 @@ def _snapshot() -> dict:
         except Exception:
             wh = None
         health_busy = bool(wh and (wh.get("busy") or (wh.get("inflight") or 0) > 0))
-        is_busy = bool(w.lock.locked() or health_busy)
+        is_busy = bool(w.proxy_active or health_busy)
         # Keep gateway flag in sync with reality for scheduling
         w.busy = is_busy
         if w.ready and not is_busy:
@@ -347,6 +430,7 @@ def _snapshot() -> dict:
                 "port": w.port,
                 "ready": w.ready,
                 "busy": is_busy,
+                "proxy_active": w.proxy_active,
                 "pid": w.proc.pid if w.proc else None,
                 "last_ms": w.last_ms,
                 "worker_health": wh,
@@ -401,6 +485,19 @@ def force_reconcile():
     return _snapshot()
 
 
+@app.post("/v1/force_idle")
+async def api_force_idle(request: Request):
+    """Restart orphan (or all) busy workers so the queue can drain again."""
+    force_all = False
+    try:
+        force_all = str(request.query_params.get("all", "")).lower() in ("1", "true", "yes")
+    except Exception:
+        force_all = False
+    return await asyncio.get_running_loop().run_in_executor(
+        None, lambda: force_idle_workers(force_all=force_all)
+    )
+
+
 @app.post("/v1/image2svg")
 async def image2svg(request: Request, file: UploadFile = File(...), stream: bool = False):
     suffix = Path(file.filename or "input.png").suffix.lower() or ".png"
@@ -431,13 +528,16 @@ async def image2svg(request: Request, file: UploadFile = File(...), stream: bool
         )
 
     await worker.lock.acquire()
+    worker.proxy_active = True
     worker.busy = True
+    worker.orphan_since = None
     t0 = time.time()
     url = _worker_url(worker, f"/v1/image2svg?stream={'1' if stream else '0'}")
     files = {"file": (file.filename or f"input{suffix}", raw, file.content_type or "application/octet-stream")}
 
     def _release() -> None:
         worker.last_ms = (time.time() - t0) * 1000.0
+        worker.proxy_active = False
         worker.busy = False
         try:
             worker.lock.release()
@@ -498,11 +598,11 @@ async def image2svg(request: Request, file: UploadFile = File(...), stream: bool
     except HTTPException:
         # non-stream path already released in its finally; stream path only hits here
         # before StreamingResponse is returned.
-        if worker.lock.locked():
+        if worker.proxy_active or worker.lock.locked():
             _release()
         raise
     except Exception as e:
-        if worker.lock.locked():
+        if worker.proxy_active or worker.lock.locked():
             _release()
         raise HTTPException(status_code=500, detail=str(e)[:800]) from e
 

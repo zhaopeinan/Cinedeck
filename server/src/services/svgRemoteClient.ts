@@ -64,6 +64,37 @@ export async function checkSvgRemoteHealth(): Promise<SvgRemoteHealth> {
   }
 }
 
+/**
+ * Ask gateway to cancel/restart orphan busy workers (client aborted but CUDA still running).
+ * Returns restarted GPU indexes when available.
+ */
+export async function forceSvgRemoteIdle(opts?: { all?: boolean }): Promise<{
+  ok: boolean;
+  restarted?: number[];
+  workers_idle?: number;
+  detail?: string;
+}> {
+  const base = getUnlimitedSvgBaseUrl();
+  const qs = opts?.all ? '?all=1' : '';
+  try {
+    const res = await axios.post(`${base}/v1/force_idle${qs}`, null, {
+      timeout: 120_000,
+      proxy: false as any,
+    });
+    const data = res.data || {};
+    return {
+      ok: true,
+      restarted: Array.isArray(data.restarted_gpus) ? data.restarted_gpus : [],
+      workers_idle: Number(data.workers_idle) || 0,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      detail: e?.message || 'force_idle failed',
+    };
+  }
+}
+
 /** Legacy non-streaming call. */
 export async function remoteImageToSvg(imagePath: string): Promise<string> {
   return remoteImageToSvgStreaming(imagePath);

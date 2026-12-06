@@ -13,7 +13,13 @@ from typing import AsyncIterator
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-from infer_fp16 import convert_image_to_svg, ensure_model, health_payload
+from infer_fp16 import (
+    clear_cancel,
+    convert_image_to_svg,
+    ensure_model,
+    health_payload,
+    request_cancel,
+)
 
 HOST = os.environ.get("UNLIMITED_SVG_HOST", "0.0.0.0")
 PORT = int(os.environ.get("UNLIMITED_SVG_PORT", "18186"))
@@ -41,6 +47,21 @@ def health():
     payload["role"] = os.environ.get("UNLIMITED_SVG_ROLE", "worker")
     payload["worker_gpu"] = os.environ.get("UNLIMITED_SVG_WORKER_GPU")
     return payload
+
+
+@app.post("/v1/force_idle")
+def force_idle():
+    """Cooperative cancel + clear busy flags (gateway may still restart process)."""
+    global _busy, _inflight
+    request_cancel()
+    _inflight = 0
+    _busy = False
+    try:
+        if _infer_lock.locked():
+            _infer_lock.release()
+    except RuntimeError:
+        pass
+    return {"ok": True, "busy": False, "inflight": 0, "cancelled": True}
 
 
 def _ndjson(obj: dict) -> bytes:
@@ -102,6 +123,7 @@ async def image2svg(file: UploadFile = File(...), stream: bool = False):
 
     # ---- streaming NDJSON ----
     await _infer_lock.acquire()
+    clear_cancel()
     _busy = True
     _inflight += 1
     t0 = time.time()
@@ -124,6 +146,7 @@ async def image2svg(file: UploadFile = File(...), stream: bool = False):
     async def events() -> AsyncIterator[bytes]:
         global _busy, _last_ms, _inflight
         fut = loop.run_in_executor(None, run_infer)
+        client_gone = False
         try:
             yield _ndjson({"event": "start"})
             while True:
@@ -145,16 +168,24 @@ async def image2svg(file: UploadFile = File(...), stream: bool = False):
                 yield _ndjson({"event": "done", "chars": len(svg), "svg": svg, "ms": _last_ms})
             except Exception as e:
                 yield _ndjson({"event": "error", "detail": str(e)[:800]})
+        except (asyncio.CancelledError, GeneratorExit):
+            client_gone = True
+            request_cancel()
+            raise
         finally:
-            # Always wait for the executor job so we don't orphan GPU work or clear
-            # busy while generation is still running (client disconnect / stream abort).
+            if client_gone or not fut.done():
+                request_cancel()
+            # Bound wait: do not keep the worker marked busy for hours after abort.
             if not fut.done():
                 try:
-                    await fut
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=20.0)
                 except Exception:
                     pass
             _inflight = max(0, _inflight - 1)
-            _busy = _inflight > 0
+            _busy = _inflight > 0 and fut.done() and not client_gone
+            if client_gone:
+                _inflight = 0
+                _busy = False
             try:
                 _infer_lock.release()
             except RuntimeError:

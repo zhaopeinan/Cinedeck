@@ -53,6 +53,8 @@ cd server && npm run dev
 - `UNLIMITED_SVG_TIMEOUT_MS` 默认 5 小时
 - 停滞保护：`UNLIMITED_SVG_STALL_MS` 默认 2 分钟无有效字符进度则中止并自动重试
 - 自动重试：`UNLIMITED_SVG_MAX_ATTEMPTS` 默认 3 次（含 Incomplete SVG / 路径退化）
+- **僵尸 GPU 清理**：客户端中止后 worker 仍 `busy` 时，网关 `POST /v1/force_idle` 会重启孤儿 worker；dispatcher 在本地无 running 且远程 busy 时自动调用。也可手动：
+  `curl -X POST http://127.0.0.1:18186/v1/force_idle`
 
 ## 产品入口
 
