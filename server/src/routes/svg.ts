@@ -189,12 +189,15 @@ export function createSvgRouter(jobs: SvgJobService, accessControl?: AccessContr
         });
       }
       const title = decodeUploadFilename(file.originalname || 'image').slice(0, 80);
+      const complexRaw = String((req.body as any)?.complex ?? '').toLowerCase();
+      const complex = complexRaw === '1' || complexRaw === 'true' || complexRaw === 'yes';
       const row = jobs.create({
         id: jobId,
         userId: user.id,
         mode: 'image',
         title,
         sourcePath: file.path,
+        complex,
       });
       pumpSvgQueue();
       return res.json({ success: true, data: publicSvgJob(row), error: null });

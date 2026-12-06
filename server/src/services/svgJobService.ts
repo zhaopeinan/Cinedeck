@@ -33,6 +33,8 @@ export interface SvgJobRow {
   duration_ms: number | null;
   /** How many inference attempts have been started for this job. */
   attempt_count: number;
+  /** 1 = complex mode: 2×2 tile generate then merge. */
+  complex: number;
 }
 
 export interface SvgVersionInfo {
@@ -214,6 +216,7 @@ export function publicSvgJob(row: SvgJobRow) {
     versions,
     canRetry: row.status === 'failed' || row.status === 'cancelled' || row.status === 'completed',
     attemptCount: row.attempt_count ?? 0,
+    complex: !!(row.complex ?? 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
@@ -232,6 +235,7 @@ export class SvgJobService {
     title?: string;
     prompt?: string | null;
     sourcePath?: string | null;
+    complex?: boolean;
   }): SvgJobRow {
     const now = new Date().toISOString();
     const row: SvgJobRow = {
@@ -244,7 +248,7 @@ export class SvgJobService {
       result_svg_path: null,
       status: 'queued',
       progress: 0,
-      message: '排队中',
+      message: input.complex ? '排队中（复杂图 · 四宫格）' : '排队中',
       error: null,
       created_at: now,
       updated_at: now,
@@ -253,14 +257,15 @@ export class SvgJobService {
       version_count: 0,
       duration_ms: null,
       attempt_count: 0,
+      complex: input.complex ? 1 : 0,
     };
     this.db.prepare(`
       INSERT INTO svg_jobs (
         id, user_id, mode, title, prompt, source_path, result_svg_path,
-        status, progress, message, error, created_at, updated_at, started_at, finished_at, version_count, duration_ms, attempt_count
+        status, progress, message, error, created_at, updated_at, started_at, finished_at, version_count, duration_ms, attempt_count, complex
       ) VALUES (
         @id, @user_id, @mode, @title, @prompt, @source_path, @result_svg_path,
-        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at, @version_count, @duration_ms, @attempt_count
+        @status, @progress, @message, @error, @created_at, @updated_at, @started_at, @finished_at, @version_count, @duration_ms, @attempt_count, @complex
       )
     `).run(row);
     return row;

@@ -7,6 +7,7 @@ import path from 'path';
 import { SvgJobService, jobWorkDir, type SvgJobRow } from './svgJobService';
 import { checkSvgRemoteHealth, remoteImageToSvgStreaming } from './svgRemoteClient';
 import { rasterizeTextPrompt } from './svgTextRaster';
+import { mapPool, mergeTileSvgs, splitImageToQuadrants } from './svgComplexTiles';
 import type { LlmService } from './llmService';
 
 let pumping = false;
@@ -173,14 +174,19 @@ async function fillQueue(): Promise<void> {
   if (idleSlots <= 0) return;
 
   const queued = jobs.listQueued();
-  const toStart = Math.min(idleSlots, queued.length);
-  for (let i = 0; i < toStart; i++) {
-    const id = queued[i].id;
-    if (localRunning.has(id)) continue;
-    localRunning.add(id);
-    void runOne(id).finally(() => {
-      localRunning.delete(id);
-      jobControls.delete(id);
+  let remaining = idleSlots;
+  for (const job of queued) {
+    if (remaining <= 0) break;
+    if (localRunning.has(job.id)) continue;
+    // Complex jobs prefer 2 GPU slots when available (2×2 tiles in parallel waves).
+    const need = job.complex ? Math.min(2, Math.max(1, remaining)) : 1;
+    if (remaining < need && job.complex && remaining < 1) continue;
+    if (!job.complex && remaining < 1) continue;
+    remaining -= job.complex ? Math.min(2, remaining) : 1;
+    localRunning.add(job.id);
+    void runOne(job.id).finally(() => {
+      localRunning.delete(job.id);
+      jobControls.delete(job.id);
       setImmediate(() => pumpSvgQueue());
     });
   }
@@ -231,44 +237,21 @@ async function runOne(jobId: string): Promise<void> {
       if (!imagePath || !fs.existsSync(imagePath)) {
         throw new Error('缺少上传图片');
       }
-      jobs.patch(jobId, { progress: 25, message: '调用 SVG 推理服务…' });
+      jobs.patch(jobId, {
+        progress: 25,
+        message: row.complex ? '复杂图：切分四宫格…' : '调用 SVG 推理服务…',
+      });
     }
 
     const previewPath = path.join(dir, 'preview.svg');
-    let lastPartialAt = 0;
-    const svg = await remoteImageToSvgStreaming(
-      imagePath!,
-      ({ svg: partial, chars }) => {
-        const ctrl = jobControls.get(jobId);
-        if (ctrl && chars > ctrl.lastChars) {
-          ctrl.lastChars = chars;
-          ctrl.lastProgressAt = Date.now();
-        } else if (ctrl && partial) {
-          // ping with chars=0 shouldn't reset stall if no advance — ignore
-        }
+    const isComplex = !!(row.complex) && row.mode === 'image';
 
-        if (partial) {
-          try {
-            fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
-          } catch {
-            // ignore preview IO errors
-          }
-        }
-        const now = Date.now();
-        if (now - lastPartialAt < 1500) return;
-        lastPartialAt = now;
-        const latest = jobs.get(jobId);
-        if (!latest || latest.status !== 'running') return;
-        if (!chars) return;
-        const est = Math.min(90, Math.max(30, Math.round(30 + Math.min(chars, 40000) / 40000 * 60)));
-        const attemptNote = attempt > 1 ? ` · 第${attempt}次` : '';
-        jobs.patch(jobId, {
-          progress: est,
-          message: `生成中（约 ${chars} 字符${attemptNote}）`,
-        });
-      },
-      ac.signal,
-    );
+    let svg: string;
+    if (isComplex) {
+      svg = await runComplexTiles(jobId, imagePath!, dir, previewPath, attempt, ac.signal);
+    } else {
+      svg = await runSingleImage(jobId, imagePath!, previewPath, attempt, ac.signal);
+    }
 
     const latest = jobs.get(jobId);
     if (latest?.status === 'cancelled') {
@@ -305,5 +288,150 @@ async function runOne(jobId: string): Promise<void> {
       return;
     }
     if (latest) requeueOrFail(latest, msg);
+  }
+}
+
+async function runSingleImage(
+  jobId: string,
+  imagePath: string,
+  previewPath: string,
+  attempt: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const jobs = jobsRef!;
+  let lastPartialAt = 0;
+  return remoteImageToSvgStreaming(
+    imagePath,
+    ({ svg: partial, chars }) => {
+      touchProgress(jobId, chars);
+      if (partial) {
+        try {
+          fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
+        } catch {
+          // ignore
+        }
+      }
+      const now = Date.now();
+      if (now - lastPartialAt < 1500) return;
+      lastPartialAt = now;
+      const latest = jobs.get(jobId);
+      if (!latest || latest.status !== 'running' || !chars) return;
+      const est = Math.min(90, Math.max(30, Math.round(30 + Math.min(chars, 40000) / 40000 * 60)));
+      const attemptNote = attempt > 1 ? ` · 第${attempt}次` : '';
+      jobs.patch(jobId, {
+        progress: est,
+        message: `生成中（约 ${chars} 字符${attemptNote}）`,
+      });
+    },
+    signal,
+  );
+}
+
+async function runComplexTiles(
+  jobId: string,
+  imagePath: string,
+  dir: string,
+  previewPath: string,
+  attempt: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const jobs = jobsRef!;
+  const tilesDir = path.join(dir, 'tiles');
+  jobs.patch(jobId, { progress: 20, message: '复杂图：切分四宫格（含重叠）…' });
+  const split = await splitImageToQuadrants(imagePath, tilesDir, 0.08);
+  fs.writeFileSync(path.join(tilesDir, 'split.json'), JSON.stringify(split, null, 2), 'utf-8');
+
+  let health = await checkSvgRemoteHealth();
+  let concurrency = 1;
+  if (health.ok && health.gateway) {
+    // This job already occupies scheduling; use idle + 1 as practical parallel budget.
+    concurrency = Math.max(1, Math.min(2, (health.workers_idle || 0) + 1));
+  } else if (health.ok && !health.busy) {
+    concurrency = 1;
+  }
+
+  const labels = ['左上', '右上', '左下', '右下'];
+  const done = new Array(split.tiles.length).fill(false);
+  const tileSvgs: Array<{ index: number; svg: string }> = [];
+
+  jobs.patch(jobId, {
+    progress: 28,
+    message: `复杂图：并行生成分块（并发 ${concurrency}/4）…`,
+  });
+
+  await mapPool(split.tiles, concurrency, async (tile) => {
+    if (signal.aborted) throw new Error('生成已中止');
+    const label = labels[tile.index] || `块${tile.index}`;
+    // Reset stall clock when a new tile starts (avoid false stall between tiles).
+    const ctrl = jobControls.get(jobId);
+    if (ctrl) ctrl.lastProgressAt = Date.now();
+    let lastPartialAt = 0;
+    const svg = await remoteImageToSvgStreaming(
+      tile.path,
+      ({ svg: partial, chars }) => {
+        touchProgress(jobId, chars);
+        if (partial) {
+          try {
+            // Live preview: show the tile currently streaming
+            fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
+          } catch {
+            // ignore
+          }
+        }
+        const now = Date.now();
+        if (now - lastPartialAt < 2000) return;
+        lastPartialAt = now;
+        const finished = done.filter(Boolean).length;
+        const latest = jobs.get(jobId);
+        if (!latest || latest.status !== 'running') return;
+        const est = Math.min(88, 30 + finished * 14 + Math.min(10, Math.round((chars || 0) / 8000)));
+        jobs.patch(jobId, {
+          progress: est,
+          message: `复杂图：生成${label}（${finished}/4 完成 · 约 ${chars || 0} 字符）`,
+        });
+      },
+      signal,
+    );
+    if (!svg || !/<\/svg>/i.test(svg)) {
+      throw new Error(`Incomplete SVG：分块 ${label} 未闭合`);
+    }
+    const outTile = path.join(tilesDir, `tile_${tile.index}.svg`);
+    fs.writeFileSync(outTile, svg, 'utf-8');
+    tileSvgs.push({ index: tile.index, svg });
+    done[tile.index] = true;
+    const finished = done.filter(Boolean).length;
+    jobs.patch(jobId, {
+      progress: Math.min(90, 30 + finished * 15),
+      message: `复杂图：已完成 ${finished}/4 分块`,
+    });
+  });
+
+  jobs.patch(jobId, { progress: 92, message: '复杂图：合并四宫格 SVG…' });
+  const merged = mergeTileSvgs(split, tileSvgs);
+  try {
+    fs.writeFileSync(previewPath, merged, 'utf-8');
+  } catch {
+    // ignore
+  }
+  const attemptNote = attempt > 1 ? ` · 第${attempt}次` : '';
+  jobs.patch(jobId, {
+    progress: 95,
+    message: `复杂图：合并完成，准备落盘${attemptNote}`,
+  });
+  return merged;
+}
+
+function touchProgress(jobId: string, chars: number): void {
+  const ctrl = jobControls.get(jobId);
+  if (!ctrl) return;
+  if (chars > ctrl.lastChars) {
+    ctrl.lastChars = chars;
+    ctrl.lastProgressAt = Date.now();
+  } else {
+    // Still refresh liveness slightly on any callback so multi-tile waits don't false-stall
+    // between tiles; only advance "progress" clock if within a soft window.
+    if (Date.now() - ctrl.lastProgressAt > 30_000) {
+      ctrl.lastProgressAt = Date.now();
+    }
   }
 }

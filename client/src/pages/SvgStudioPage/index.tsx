@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Alert, Button, Card, Col, Input, List, Popconfirm, Progress, Row, Space, Tabs, Tag,
+  Alert, Button, Card, Checkbox, Col, Input, List, Popconfirm, Progress, Row, Space, Tabs, Tag,
   Typography, Upload, message,
 } from 'antd';
 import {
@@ -39,6 +39,8 @@ type SvgJob = {
   versionCount?: number;
   versions?: SvgVersion[];
   canRetry?: boolean;
+  attemptCount?: number;
+  complex?: boolean;
   createdAt: string;
   startedAt?: string | null;
   finishedAt?: string | null;
@@ -81,6 +83,7 @@ const SvgStudioPage: React.FC = () => {
   const [jobs, setJobs] = useState<SvgJob[]>([]);
   const [activeId, setActiveId] = useState<string | null>(params.get('job'));
   const [submitting, setSubmitting] = useState(false);
+  const [complexMode, setComplexMode] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [previewVersion, setPreviewVersion] = useState<number | null>(null);
@@ -151,9 +154,9 @@ const SvgStudioPage: React.FC = () => {
     }
     setSubmitting(true);
     try {
-      const res = await svgApi.createImageJob(file);
+      const res = await svgApi.createImageJob(file, { complex: complexMode });
       const job = res.data.data as SvgJob;
-      message.success('已提交图片转 SVG');
+      message.success(complexMode ? '已提交复杂图转换（四宫格）' : '已提交图片转 SVG');
       setActiveId(job.id);
       setFile(null);
       await loadJobs();
@@ -241,7 +244,7 @@ const SvgStudioPage: React.FC = () => {
 
       <Title level={2} style={{ marginBottom: 4 }}>矢量工坊</Title>
       <Paragraph type="secondary" style={{ marginBottom: 20 }}>
-        图片或文字转可编辑 SVG（gpu05 GPU6 · Unlimited-SVG）。复杂图通常需要数分钟；失败可重试，成功也可重新生成并保留多版本。
+        图片或文字转可编辑 SVG（gpu05 多卡 · Unlimited-SVG）。可勾选「复杂图」做四宫格分块生成再合成；失败可重试，成功也可重新生成并保留多版本。
       </Paragraph>
 
       {health && !health.ok && (
@@ -287,6 +290,19 @@ const SvgStudioPage: React.FC = () => {
                         <p className="ant-upload-drag-icon"><FileImageOutlined /></p>
                         <p className="ant-upload-text">拖拽或点击上传示意图 / 架构图</p>
                       </Dragger>
+                      <Checkbox
+                        checked={complexMode}
+                        onChange={(e) => setComplexMode(e.target.checked)}
+                      >
+                        复杂图模式（切成 4 块分别生成再合成，更慢但更稳）
+                      </Checkbox>
+                      {complexMode && (
+                        <Alert
+                          type="info"
+                          showIcon
+                          message="复杂图会做 2×2 重叠切分，接缝处可能略有不齐；适合大图 / 长图。"
+                        />
+                      )}
                       <Button
                         type="primary"
                         icon={<CloudUploadOutlined />}
@@ -295,7 +311,7 @@ const SvgStudioPage: React.FC = () => {
                         onClick={() => void submitImage()}
                         block
                       >
-                        开始转换
+                        {complexMode ? '开始复杂图转换' : '开始转换'}
                       </Button>
                     </Space>
                   ),
@@ -337,6 +353,7 @@ const SvgStudioPage: React.FC = () => {
                 <div>
                   <Tag color={STATUS[active.status]?.color}>{STATUS[active.status]?.text || active.status}</Tag>
                   <Text strong style={{ marginLeft: 8 }}>{active.title}</Text>
+                  {active.complex ? <Tag color="purple" style={{ marginLeft: 8 }}>复杂图</Tag> : null}
                   {!!active.versionCount && (
                     <Tag style={{ marginLeft: 8 }}>{active.versionCount} 个版本</Tag>
                   )}
@@ -615,6 +632,7 @@ const SvgStudioPage: React.FC = () => {
                   <Space>
                     <Tag color={STATUS[item.status]?.color}>{STATUS[item.status]?.text || item.status}</Tag>
                     <span>{item.mode === 'text' ? '文字' : '图片'} · {item.title}</span>
+                    {item.complex ? <Tag color="purple">复杂图</Tag> : null}
                     {!!item.versionCount && <Tag>{item.versionCount} 版</Tag>}
                   </Space>
                 )}

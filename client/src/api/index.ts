@@ -1010,9 +1010,10 @@ export const svgApi = {
   }>>('/svg/health'),
   listJobs: () => apiClient.get<ApiResponse<{ jobs: any[]; hasRunning: boolean }>>('/svg/jobs'),
   getJob: (id: string) => apiClient.get<ApiResponse<any>>(`/svg/jobs/${id}`),
-  createImageJob: (file: File) => {
+  createImageJob: (file: File, opts?: { complex?: boolean }) => {
     const form = new FormData();
     form.append('file', file);
+    if (opts?.complex) form.append('complex', '1');
     return apiClient.post<ApiResponse<any>>('/svg/jobs', form, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 120000,

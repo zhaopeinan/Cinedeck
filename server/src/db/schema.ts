@@ -528,6 +528,9 @@ export function initDatabase(dbPath?: string): Database.Database {
     if (!svgCols.find((c) => c.name === 'attempt_count')) {
       db.exec('ALTER TABLE svg_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0');
     }
+    if (!svgCols.find((c) => c.name === 'complex')) {
+      db.exec('ALTER TABLE svg_jobs ADD COLUMN complex INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   // Open platform API keys (external access to TTS / Avatar)
