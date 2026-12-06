@@ -30,8 +30,8 @@ const MAX_ATTEMPTS = Math.max(1, Number(process.env.UNLIMITED_SVG_MAX_ATTEMPTS |
 /** No char progress for this long ⇒ stall (abort + retry). */
 const STALL_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_STALL_MS || 2 * 60 * 1000));
 const WATCHDOG_MS = 15_000;
-/** Cooldown between orphan GPU force_idle calls (keep high to avoid reboot thrash). */
-const ORPHAN_FORCE_COOLDOWN_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_ORPHAN_FORCE_MS || 3 * 60_000));
+/** Cooldown between orphan GPU force_idle calls. */
+const ORPHAN_FORCE_COOLDOWN_MS = Math.max(45_000, Number(process.env.UNLIMITED_SVG_ORPHAN_FORCE_MS || 90_000));
 /** No chars yet: allow long vision-encode / first-token window before stall. */
 const FIRST_TOKEN_GRACE_MS = Math.max(STALL_MS, Number(process.env.UNLIMITED_SVG_FIRST_TOKEN_GRACE_MS || 8 * 60 * 1000));
 let lastOrphanForceAt = 0;
@@ -158,11 +158,40 @@ function stallWatchdog(): void {
     requeueOrFail(row, `生成停滞：超过 ${Math.round(limit / 60000)} 分钟无进度更新`);
   }
   if (abortedLive) {
-    // Delay cleanup so abort HTTP teardown can finish; don't thrash reboots.
-    setTimeout(() => void clearOrphanRemoteWorkers('stall-abort'), 15_000);
+    // After abort, worker should self-exit; force_idle is a backup if proxy stuck.
+    setTimeout(() => {
+      if (localRunning.size === 0) void clearOrphanRemoteWorkers('stall-abort');
+    }, 12_000);
   }
-  // Do NOT auto force_idle on watchdog-idle: gateway orphan timer handles that.
-  // Aggressive force_idle here caused a reboot↔retry death spiral.
+  // Safety: local fully idle but remote still busy for a while → orphan CUDA.
+  if (localRunning.size === 0 && jobs.countRunning() === 0) {
+    void maybeReapRemoteOrphans();
+  }
+}
+
+/** Only force_idle when remote busy persists across two watchdog ticks with no local work. */
+let idleBusyTicks = 0;
+async function maybeReapRemoteOrphans(): Promise<void> {
+  try {
+    const health = await checkSvgRemoteHealth();
+    if (!health.ok || !health.gateway) {
+      idleBusyTicks = 0;
+      return;
+    }
+    const busy = Number(health.workers_busy || 0);
+    if (busy <= 0 || localRunning.size > 0) {
+      idleBusyTicks = 0;
+      return;
+    }
+    idleBusyTicks += 1;
+    // ~30s of sustained orphan busy (watchdog every 15s)
+    if (idleBusyTicks >= 2) {
+      idleBusyTicks = 0;
+      await clearOrphanRemoteWorkers('watchdog-idle-persistent');
+    }
+  } catch {
+    idleBusyTicks = 0;
+  }
 }
 
 async function clearOrphanRemoteWorkers(reason: string, opts?: { all?: boolean }): Promise<void> {
@@ -236,12 +265,11 @@ async function fillQueue(): Promise<void> {
 
   const queued = jobs.listQueued();
     if (idleSlots <= 0) {
-    // Surface why jobs sit in queue. Gateway auto-reaps orphans; avoid force_idle thrash here.
     for (const q of queued.slice(0, 8)) {
       const msg = !healthOk
         ? `排队中：SVG 服务不可用${healthDetail ? `（${healthDetail.slice(0, 60)}）` : ''}`
         : healthBusy > 0
-          ? `排队中：GPU worker 占用中（busy=${healthBusy}），等待释放…`
+          ? `排队中：GPU 正被其他任务/收尾占用（busy=${healthBusy}），稍后自动继续…`
           : '排队中：等待空闲 GPU worker（模型加载中）…';
       if (q.message !== msg) jobs.patch(q.id, { message: msg });
     }

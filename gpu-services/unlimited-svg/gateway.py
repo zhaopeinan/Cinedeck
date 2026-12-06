@@ -47,8 +47,9 @@ LOG_DIR = Path(os.environ.get("UNLIMITED_SVG_LOG_DIR", "/data/home/pnzhao/unlimi
 RECONCILE_SEC = float(os.environ.get("UNLIMITED_SVG_RECONCILE_SEC", "20"))
 WORKER_BOOT_TIMEOUT = float(os.environ.get("UNLIMITED_SVG_WORKER_BOOT_SEC", "600"))
 # Worker reports busy but gateway lock is free → orphan after client abort.
-# After client abort, CUDA generate may linger; don't reboot too fast (retry thrash).
-ORPHAN_BUSY_SEC = float(os.environ.get("UNLIMITED_SVG_ORPHAN_BUSY_SEC", "180"))
+# After client abort, CUDA may linger briefly; workers now self-exit on stuck cancel.
+# Keep this as a safety net if a worker fails to suicide.
+ORPHAN_BUSY_SEC = float(os.environ.get("UNLIMITED_SVG_ORPHAN_BUSY_SEC", "45"))
 PRELOAD = os.environ.get("UNLIMITED_SVG_PRELOAD", "1") not in ("0", "false", "False")
 
 app = FastAPI(title="Unlimited-SVG Gateway", version="2.0.0")

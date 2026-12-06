@@ -175,10 +175,12 @@ async def image2svg(file: UploadFile = File(...), stream: bool = False):
         finally:
             if client_gone or not fut.done():
                 request_cancel()
-            # Bound wait: do not keep the worker marked busy for hours after abort.
+            # Bound wait after abort. transformers.generate cannot be hard-cancelled;
+            # if CUDA is still stuck, exit the process so the gateway respawns an idle worker
+            # instead of leaving a multi-minute "zombie busy" that blocks the queue.
             if not fut.done():
                 try:
-                    await asyncio.wait_for(asyncio.shield(fut), timeout=20.0)
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=8.0)
                 except Exception:
                     pass
             _inflight = max(0, _inflight - 1)
@@ -195,6 +197,12 @@ async def image2svg(file: UploadFile = File(...), stream: bool = False):
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+            if client_gone and not fut.done():
+                print(
+                    "[worker] client gone but CUDA generate still running — exiting so gateway can respawn",
+                    flush=True,
+                )
+                os._exit(71)
 
     return StreamingResponse(events(), media_type="application/x-ndjson; charset=utf-8")
 
