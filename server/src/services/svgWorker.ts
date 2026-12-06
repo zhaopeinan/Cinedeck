@@ -58,7 +58,7 @@ function annotateDefsOnlyPreview(svg: string, rawChars = 0): string {
 }
 
 function isRetryableFailure(msg: string): boolean {
-  return /Incomplete SVG|未闭合|停滞|中止|返回内容无效|ECONNRESET|socket hang up|timeout|超时|正忙|busy|409/i.test(msg);
+  return /Incomplete SVG|未闭合|停滞|中止|返回内容无效|ECONNRESET|socket hang up|timeout|超时|正忙|busy|409|unknown error|连接丢失|服务重启|force_idle|EPIPE/i.test(msg);
 }
 
 function requeueOrFail(row: SvgJobRow, reason: string): void {
@@ -160,7 +160,7 @@ function stallWatchdog(): void {
   }
 }
 
-async function clearOrphanRemoteWorkers(reason: string): Promise<void> {
+async function clearOrphanRemoteWorkers(reason: string, opts?: { all?: boolean }): Promise<void> {
   const now = Date.now();
   if (orphanForceInflight) return;
   if (now - lastOrphanForceAt < ORPHAN_FORCE_COOLDOWN_MS) return;
@@ -171,11 +171,11 @@ async function clearOrphanRemoteWorkers(reason: string): Promise<void> {
     if (!health.ok || !health.gateway) return;
     const busy = Number(health.workers_busy || 0);
     const idle = Number(health.workers_idle || 0);
-    if (busy <= 0) return;
+    if (busy <= 0 && !opts?.all) return;
     // Only force when we have nothing local running (true orphans), or after stall abort.
-    if (reason === 'watchdog-idle' && localRunning.size > 0) return;
-    console.warn(`[svgWorker] force_idle (${reason}): remote busy=${busy} idle=${idle}`);
-    const res = await forceSvgRemoteIdle();
+    if ((reason === 'watchdog-idle' || reason === 'fill-queue-blocked') && localRunning.size > 0) return;
+    console.warn(`[svgWorker] force_idle (${reason}): remote busy=${busy} idle=${idle} all=${!!opts?.all}`);
+    const res = await forceSvgRemoteIdle({ all: opts?.all });
     console.warn(
       `[svgWorker] force_idle done ok=${res.ok} restarted=${JSON.stringify(res.restarted || [])} idle=${res.workers_idle}`,
     );
@@ -431,52 +431,64 @@ async function runComplexTiles(
     message: `复杂图：并行生成分块（并发 ${concurrency}/4）…`,
   });
 
-  await mapPool(split.tiles, concurrency, async (tile) => {
-    if (signal.aborted) throw new Error('生成已中止');
-    const label = labels[tile.index] || `块${tile.index}`;
-    // Reset stall clock when a new tile starts (avoid false stall between tiles).
-    const ctrl = jobControls.get(jobId);
-    if (ctrl) ctrl.lastProgressAt = Date.now();
-    let lastPartialAt = 0;
-    const svg = await remoteImageToSvgStreaming(
-      tile.path,
-      ({ svg: partial, chars }) => {
-        touchProgress(jobId, chars);
-        if (partial) {
-          try {
-            // Live preview: show the tile currently streaming
-            fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
-          } catch {
-            // ignore
+  try {
+    await mapPool(split.tiles, concurrency, async (tile) => {
+      if (signal.aborted) throw new Error('生成已中止');
+      const label = labels[tile.index] || `块${tile.index}`;
+      // Reset stall clock when a new tile starts (avoid false stall between tiles).
+      const ctrl = jobControls.get(jobId);
+      if (ctrl) ctrl.lastProgressAt = Date.now();
+      let lastPartialAt = 0;
+      const svg = await remoteImageToSvgStreaming(
+        tile.path,
+        ({ svg: partial, chars }) => {
+          touchProgress(jobId, chars);
+          if (partial) {
+            try {
+              // Live preview: show the tile currently streaming
+              fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
+            } catch {
+              // ignore
+            }
           }
-        }
-        const now = Date.now();
-        if (now - lastPartialAt < 2000) return;
-        lastPartialAt = now;
-        const finished = done.filter(Boolean).length;
-        const latest = jobs.get(jobId);
-        if (!latest || latest.status !== 'running') return;
-        const est = Math.min(88, 30 + finished * 14 + Math.min(10, Math.round((chars || 0) / 8000)));
-        jobs.patch(jobId, {
-          progress: est,
-          message: `复杂图：生成${label}（${finished}/4 完成 · 约 ${chars || 0} 字符）`,
-        });
-      },
-      signal,
-    );
-    if (!svg || !/<\/svg>/i.test(svg)) {
-      throw new Error(`Incomplete SVG：分块 ${label} 未闭合`);
-    }
-    const outTile = path.join(tilesDir, `tile_${tile.index}.svg`);
-    fs.writeFileSync(outTile, svg, 'utf-8');
-    tileSvgs.push({ index: tile.index, svg });
-    done[tile.index] = true;
-    const finished = done.filter(Boolean).length;
-    jobs.patch(jobId, {
-      progress: Math.min(90, 30 + finished * 15),
-      message: `复杂图：已完成 ${finished}/4 分块`,
+          const now = Date.now();
+          if (now - lastPartialAt < 2000) return;
+          lastPartialAt = now;
+          const finished = done.filter(Boolean).length;
+          const latest = jobs.get(jobId);
+          if (!latest || latest.status !== 'running') return;
+          const est = Math.min(88, 30 + finished * 14 + Math.min(10, Math.round((chars || 0) / 8000)));
+          jobs.patch(jobId, {
+            progress: est,
+            message: `复杂图：生成${label}（${finished}/4 完成 · 约 ${chars || 0} 字符）`,
+          });
+        },
+        signal,
+      );
+      if (!svg || !/<\/svg>/i.test(svg)) {
+        throw new Error(`Incomplete SVG：分块 ${label} 未闭合`);
+      }
+      const outTile = path.join(tilesDir, `tile_${tile.index}.svg`);
+      fs.writeFileSync(outTile, svg, 'utf-8');
+      tileSvgs.push({ index: tile.index, svg });
+      done[tile.index] = true;
+      const finished = done.filter(Boolean).length;
+      jobs.patch(jobId, {
+        progress: Math.min(90, 30 + finished * 15),
+        message: `复杂图：已完成 ${finished}/4 分块`,
+      });
     });
-  });
+  } catch (e) {
+    // Fail-fast: abort sibling tile HTTP streams so GPUs are not left busy.
+    const ctrl = jobControls.get(jobId);
+    try {
+      ctrl?.abort();
+    } catch {
+      // ignore
+    }
+    void clearOrphanRemoteWorkers('complex-tile-fail');
+    throw e;
+  }
 
   jobs.patch(jobId, { progress: 92, message: '复杂图：合并四宫格 SVG…' });
   const merged = mergeTileSvgs(split, tileSvgs);

@@ -11,6 +11,7 @@ Unlimited-SVG multi-GPU gateway.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -588,7 +589,9 @@ async def image2svg(request: Request, file: UploadFile = File(...), stream: bool
                         break
                     elif kind == "error":
                         detail = item[2]
-                        yield (f'{{"event":"error","detail":{detail!r}}}\n').encode()
+                        # Always emit JSON-safe detail (avoid broken NDJSON from !r quirks).
+                        payload = json.dumps({"event": "error", "detail": str(detail)[:800]}, ensure_ascii=False)
+                        yield (payload + "\n").encode()
                         break
                 await fut
             finally:
