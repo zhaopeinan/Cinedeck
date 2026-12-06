@@ -30,8 +30,10 @@ const MAX_ATTEMPTS = Math.max(1, Number(process.env.UNLIMITED_SVG_MAX_ATTEMPTS |
 /** No char progress for this long ⇒ stall (abort + retry). */
 const STALL_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_STALL_MS || 2 * 60 * 1000));
 const WATCHDOG_MS = 15_000;
-/** Cooldown between orphan GPU force_idle calls. */
-const ORPHAN_FORCE_COOLDOWN_MS = Math.max(20_000, Number(process.env.UNLIMITED_SVG_ORPHAN_FORCE_MS || 45_000));
+/** Cooldown between orphan GPU force_idle calls (keep high to avoid reboot thrash). */
+const ORPHAN_FORCE_COOLDOWN_MS = Math.max(60_000, Number(process.env.UNLIMITED_SVG_ORPHAN_FORCE_MS || 3 * 60_000));
+/** No chars yet: allow long vision-encode / first-token window before stall. */
+const FIRST_TOKEN_GRACE_MS = Math.max(STALL_MS, Number(process.env.UNLIMITED_SVG_FIRST_TOKEN_GRACE_MS || 8 * 60 * 1000));
 let lastOrphanForceAt = 0;
 let orphanForceInflight = false;
 
@@ -140,24 +142,27 @@ function stallWatchdog(): void {
   for (const row of jobs.listRunning()) {
     const ctrl = jobControls.get(row.id);
     const lastProgress = ctrl?.lastProgressAt ?? (Date.parse(row.updated_at || '') || 0);
-    if (!lastProgress || now - lastProgress < STALL_MS) continue;
+    if (!lastProgress) continue;
+    const idleFor = now - lastProgress;
+    // Before any real tokens, use a longer grace (vision encode can take minutes).
+    const limit = (ctrl && ctrl.lastChars <= 0) ? FIRST_TOKEN_GRACE_MS : STALL_MS;
+    if (idleFor < limit) continue;
 
     if (localRunning.has(row.id) && ctrl) {
-      console.warn(`[svgWorker] stall abort ${row.id} (no progress ${Math.round((now - lastProgress) / 1000)}s)`);
+      console.warn(`[svgWorker] stall abort ${row.id} (no progress ${Math.round(idleFor / 1000)}s, chars=${ctrl.lastChars})`);
       ctrl.abort();
       abortedLive = true;
       continue;
     }
     // Orphaned running row (no local worker) — DB zombie
-    requeueOrFail(row, `生成停滞：超过 ${Math.round(STALL_MS / 60000)} 分钟无进度更新`);
+    requeueOrFail(row, `生成停滞：超过 ${Math.round(limit / 60000)} 分钟无进度更新`);
   }
   if (abortedLive) {
-    void clearOrphanRemoteWorkers('stall-abort');
+    // Delay cleanup so abort HTTP teardown can finish; don't thrash reboots.
+    setTimeout(() => void clearOrphanRemoteWorkers('stall-abort'), 15_000);
   }
-  // Local idle but remote workers still busy → GPU zombie blocking the queue
-  if (localRunning.size === 0 && jobs.countRunning() === 0) {
-    void clearOrphanRemoteWorkers('watchdog-idle');
-  }
+  // Do NOT auto force_idle on watchdog-idle: gateway orphan timer handles that.
+  // Aggressive force_idle here caused a reboot↔retry death spiral.
 }
 
 async function clearOrphanRemoteWorkers(reason: string, opts?: { all?: boolean }): Promise<void> {
@@ -230,18 +235,15 @@ async function fillQueue(): Promise<void> {
   }
 
   const queued = jobs.listQueued();
-  if (idleSlots <= 0) {
-    // Surface why jobs sit in queue; trigger orphan cleanup when remote is stuck busy.
+    if (idleSlots <= 0) {
+    // Surface why jobs sit in queue. Gateway auto-reaps orphans; avoid force_idle thrash here.
     for (const q of queued.slice(0, 8)) {
       const msg = !healthOk
         ? `排队中：SVG 服务不可用${healthDetail ? `（${healthDetail.slice(0, 60)}）` : ''}`
         : healthBusy > 0
-          ? `排队中：GPU worker 占用中（busy=${healthBusy}），正在检测/清理僵尸…`
-          : '排队中：等待空闲 GPU worker…';
+          ? `排队中：GPU worker 占用中（busy=${healthBusy}），等待释放…`
+          : '排队中：等待空闲 GPU worker（模型加载中）…';
       if (q.message !== msg) jobs.patch(q.id, { message: msg });
-    }
-    if (healthOk && healthBusy > 0 && localRunning.size === 0 && jobs.countRunning() === 0) {
-      void clearOrphanRemoteWorkers('fill-queue-blocked');
     }
     return;
   }
@@ -439,32 +441,47 @@ async function runComplexTiles(
       const ctrl = jobControls.get(jobId);
       if (ctrl) ctrl.lastProgressAt = Date.now();
       let lastPartialAt = 0;
-      const svg = await remoteImageToSvgStreaming(
-        tile.path,
-        ({ svg: partial, chars }) => {
-          touchProgress(jobId, chars);
-          if (partial) {
-            try {
-              // Live preview: show the tile currently streaming
-              fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
-            } catch {
-              // ignore
-            }
+      const onPartial = ({ svg: partial, chars }: { svg: string; chars: number }) => {
+        touchProgress(jobId, chars);
+        if (partial) {
+          try {
+            // Live preview: show the tile currently streaming
+            fs.writeFileSync(previewPath, annotateDefsOnlyPreview(partial, chars), 'utf-8');
+          } catch {
+            // ignore
           }
-          const now = Date.now();
-          if (now - lastPartialAt < 2000) return;
-          lastPartialAt = now;
-          const finished = done.filter(Boolean).length;
-          const latest = jobs.get(jobId);
-          if (!latest || latest.status !== 'running') return;
-          const est = Math.min(88, 30 + finished * 14 + Math.min(10, Math.round((chars || 0) / 8000)));
-          jobs.patch(jobId, {
-            progress: est,
-            message: `复杂图：生成${label}（${finished}/4 完成 · 约 ${chars || 0} 字符）`,
-          });
-        },
-        signal,
-      );
+        }
+        const now = Date.now();
+        if (now - lastPartialAt < 2000) return;
+        lastPartialAt = now;
+        const finished = done.filter(Boolean).length;
+        const latest = jobs.get(jobId);
+        if (!latest || latest.status !== 'running') return;
+        const est = Math.min(88, 30 + finished * 14 + Math.min(10, Math.round((chars || 0) / 8000)));
+        jobs.patch(jobId, {
+          progress: est,
+          message: `复杂图：生成${label}（${finished}/4 完成 · 约 ${chars || 0} 字符）`,
+        });
+      };
+      // Retry transient busy — one tile getting 409 must not fail the whole complex job.
+      let svg = '';
+      for (let tryNo = 1; tryNo <= 4; tryNo++) {
+        if (signal.aborted) throw new Error('生成已中止');
+        try {
+          svg = await remoteImageToSvgStreaming(tile.path, onPartial, signal);
+          break;
+        } catch (err: any) {
+          const msg = String(err?.message || err);
+          if (/正忙|busy|409/i.test(msg) && tryNo < 4) {
+            jobs.patch(jobId, {
+              message: `复杂图：${label} GPU 忙，等待重试（${tryNo}/4）…`,
+            });
+            await new Promise((r) => setTimeout(r, 8_000 * tryNo));
+            continue;
+          }
+          throw err;
+        }
+      }
       if (!svg || !/<\/svg>/i.test(svg)) {
         throw new Error(`Incomplete SVG：分块 ${label} 未闭合`);
       }
@@ -486,7 +503,8 @@ async function runComplexTiles(
     } catch {
       // ignore
     }
-    void clearOrphanRemoteWorkers('complex-tile-fail');
+    // Let gateway orphan timer reap CUDA leftovers — do not force_idle here
+    // (that was rebooting workers while the other tile / next retry needed them).
     throw e;
   }
 
@@ -508,14 +526,9 @@ async function runComplexTiles(
 function touchProgress(jobId: string, chars: number): void {
   const ctrl = jobControls.get(jobId);
   if (!ctrl) return;
+  // Any stream callback (including ping / chars=0) proves the GPU link is alive.
+  ctrl.lastProgressAt = Date.now();
   if (chars > ctrl.lastChars) {
     ctrl.lastChars = chars;
-    ctrl.lastProgressAt = Date.now();
-  } else {
-    // Still refresh liveness slightly on any callback so multi-tile waits don't false-stall
-    // between tiles; only advance "progress" clock if within a soft window.
-    if (Date.now() - ctrl.lastProgressAt > 30_000) {
-      ctrl.lastProgressAt = Date.now();
-    }
   }
 }
