@@ -102,6 +102,28 @@ export function abortSvgJob(jobId: string): void {
   }
 }
 
+/**
+ * User cancel / delete: abort HTTP and promptly release GPU orphans.
+ * Does not use force_all, so other still-proxying jobs are preserved.
+ */
+export function abortAndReleaseSvgJob(jobId: string): void {
+  abortSvgJob(jobId);
+  localRunning.delete(jobId);
+  jobControls.delete(jobId);
+  // Bypass cooldown — user explicitly asked to free the card.
+  lastOrphanForceAt = 0;
+  orphanForceInflight = false;
+  setTimeout(() => {
+    void clearOrphanRemoteWorkers('user-cancel', { force: true });
+  }, 600);
+  setTimeout(() => {
+    if (localRunning.size === 0) {
+      void clearOrphanRemoteWorkers('user-cancel-followup', { force: true });
+    }
+    pumpSvgQueue();
+  }, 4_000);
+}
+
 export function initSvgWorker(jobs: SvgJobService, llm?: LlmService | null) {
   jobsRef = jobs;
   llmRef = llm || null;
@@ -194,10 +216,13 @@ async function maybeReapRemoteOrphans(): Promise<void> {
   }
 }
 
-async function clearOrphanRemoteWorkers(reason: string, opts?: { all?: boolean }): Promise<void> {
+async function clearOrphanRemoteWorkers(
+  reason: string,
+  opts?: { all?: boolean; force?: boolean },
+): Promise<void> {
   const now = Date.now();
-  if (orphanForceInflight) return;
-  if (now - lastOrphanForceAt < ORPHAN_FORCE_COOLDOWN_MS) return;
+  if (!opts?.force && orphanForceInflight) return;
+  if (!opts?.force && now - lastOrphanForceAt < ORPHAN_FORCE_COOLDOWN_MS) return;
   orphanForceInflight = true;
   lastOrphanForceAt = now;
   try {
@@ -207,7 +232,12 @@ async function clearOrphanRemoteWorkers(reason: string, opts?: { all?: boolean }
     const idle = Number(health.workers_idle || 0);
     if (busy <= 0 && !opts?.all) return;
     // Only force when we have nothing local running (true orphans), or after stall abort.
-    if ((reason === 'watchdog-idle' || reason === 'fill-queue-blocked') && localRunning.size > 0) return;
+    if ((reason === 'watchdog-idle' || reason === 'fill-queue-blocked' || reason === 'watchdog-idle-persistent')
+      && localRunning.size > 0) return;
+    // User cancel while another job still runs: only reap orphans (not force_all).
+    if (reason.startsWith('user-cancel') && localRunning.size > 0 && !opts?.all) {
+      // still OK to reap orphans
+    }
     console.warn(`[svgWorker] force_idle (${reason}): remote busy=${busy} idle=${idle} all=${!!opts?.all}`);
     const res = await forceSvgRemoteIdle({ all: opts?.all });
     console.warn(

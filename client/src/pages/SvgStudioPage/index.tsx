@@ -104,6 +104,7 @@ const SvgStudioPage: React.FC = () => {
     const res = await svgApi.listJobs();
     const list = (res.data.data?.jobs || []) as SvgJob[];
     setJobs(list);
+    setActiveId((cur) => (cur && !list.some((j) => j.id === cur) ? null : cur));
     return list;
   }, []);
 
@@ -184,8 +185,9 @@ const SvgStudioPage: React.FC = () => {
 
   const cancelJob = async (id: string) => {
     await svgApi.cancel(id);
-    message.info('已取消');
+    message.info('已取消，正在释放 GPU…');
     await loadJobs();
+    void loadHealth();
   };
 
   const deleteJob = async (id: string) => {

@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { randomUUID } from 'crypto';
 import { SvgJobService, jobWorkDir, publicSvgJob, listSvgVersions, previewPath } from '../services/svgJobService';
-import { abortSvgJob, pumpSvgQueue } from '../services/svgWorker';
+import { abortAndReleaseSvgJob, pumpSvgQueue } from '../services/svgWorker';
 import { checkSvgRemoteHealth } from '../services/svgRemoteClient';
 import { decodeUploadFilename } from '../utils/uploadFilename';
 import { AccessControl } from '../services/accessControl';
@@ -217,7 +217,7 @@ export function createSvgRouter(jobs: SvgJobService, accessControl?: AccessContr
     if (!row) {
       return res.status(404).json({ success: false, data: null, error: { code: '4040', message: '任务不存在' } });
     }
-    abortSvgJob(row.id);
+    abortAndReleaseSvgJob(row.id);
     const updated = jobs.cancel(row.id);
     pumpSvgQueue();
     res.json({ success: true, data: updated ? publicSvgJob(updated) : null, error: null });
@@ -236,7 +236,7 @@ export function createSvgRouter(jobs: SvgJobService, accessControl?: AccessContr
     if (!row) {
       return res.status(404).json({ success: false, data: null, error: { code: '4040', message: '任务不存在' } });
     }
-    abortSvgJob(row.id);
+    abortAndReleaseSvgJob(row.id);
     // Mark cancelled first so in-flight worker won't write a new version after delete
     if (row.status === 'queued' || row.status === 'running') {
       jobs.cancel(row.id);
