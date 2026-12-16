@@ -60,6 +60,9 @@ import { VoiceTtsJobService } from './services/voiceTtsJobService';
 import { SvgJobService } from './services/svgJobService';
 import { initSvgWorker, pumpSvgQueue } from './services/svgWorker';
 import { createSvgRouter } from './routes/svg';
+import { MusicJobService } from './services/musicJobService';
+import { initMusicWorker, pumpMusicQueue } from './services/musicWorker';
+import { createMusicRouter } from './routes/music';
 
 const PORT = process.env.PORT || 3001;
 
@@ -105,6 +108,7 @@ async function main() {
   const dialogueJobs = new DialogueJobService(db);
   const voiceTtsJobs = new VoiceTtsJobService(db);
   const svgJobs = new SvgJobService(db);
+  const musicJobs = new MusicJobService(db);
   const explainJobs = new ExplainJobService(db);
   const explainBatches = new ExplainBatchService(db);
   const explainGenSettings = new ExplainGenSettingsService(db);
@@ -158,6 +162,7 @@ async function main() {
   app.use('/api/v1/hyperframe', authRequired, createHyperframeRouter(hyperframeJobs, projectService, accessControl));
   app.use('/api/v1/explain', authRequired, createExplainRouter(explainJobs, llmService, explainGenSettings, explainBatches, accessControl));
   app.use('/api/v1/svg', authRequired, createSvgRouter(svgJobs, accessControl));
+  app.use('/api/v1/music', authRequired, createMusicRouter(musicJobs, accessControl));
   app.use('/api/v1/workers', createWorkerRouter()); // workers use their own auth (API key)
 
   initMoocPipeline({
@@ -198,15 +203,17 @@ async function main() {
   initExplainExportQueue(explainJobs);
   initSvgWorker(svgJobs, llmService);
   pumpSvgQueue();
+  initMusicWorker(musicJobs);
+  pumpMusicQueue();
 
   // System status (GPU etc.) — any logged-in user
   app.use('/api/v1/system', authRequired, createSystemRouter());
 
   // Unified job list / task center
-  const jobRegistry = new JobRegistry({ db, projectService, videoComposer, voiceTtsJobs, explainBatches, svgJobs });
+  const jobRegistry = new JobRegistry({ db, projectService, videoComposer, voiceTtsJobs, explainBatches, svgJobs, musicJobs });
   app.use('/api/v1/jobs', authRequired, createJobsRouter(
     jobRegistry,
-    { dialogueJobs, moocJobs, explainJobs, voiceTtsJobs, projectService, svgJobs },
+    { dialogueJobs, moocJobs, explainJobs, voiceTtsJobs, projectService, svgJobs, musicJobs },
     accessControl,
   ));
 

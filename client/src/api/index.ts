@@ -835,7 +835,8 @@ export type UnifiedJobKind =
   | 'explain'
   | 'explain_export'
   | 'explain_batch'
-  | 'svg';
+  | 'svg'
+  | 'music';
 
 /** 讲解动画（风格技能产品化） */
 export type ExplainGenSettings = {
@@ -1029,4 +1030,32 @@ export const svgApi = {
     withToken(`/api/v1/svg/jobs/${id}/preview.svg${bust != null ? `?t=${encodeURIComponent(String(bust))}` : ''}`),
   versionUrl: (id: string, version: number) =>
     withToken(`/api/v1/svg/jobs/${id}/versions/${version}.svg`),
+};
+
+/** 造乐师 · Ace-Step music generate */
+export const musicApi = {
+  health: () => apiClient.get<ApiResponse<{
+    ok: boolean;
+    busy?: boolean;
+    readiness?: string;
+    queued?: string[];
+    current?: string | null;
+    running?: string[];
+    detail?: string;
+  }>>('/music/health'),
+  listJobs: () => apiClient.get<ApiResponse<{ jobs: any[]; hasRunning: boolean }>>('/music/jobs'),
+  getJob: (id: string) => apiClient.get<ApiResponse<any>>(`/music/jobs/${id}`),
+  createJob: (body: {
+    prompt: string;
+    title?: string;
+    lyrics?: string;
+    durationSec?: number;
+    bpm?: number;
+    key?: string;
+    seed?: number;
+  }) => apiClient.post<ApiResponse<any>>('/music/jobs', body, { timeout: 60000 }),
+  cancel: (id: string) => apiClient.post<ApiResponse<any>>(`/music/jobs/${id}/cancel`),
+  retry: (id: string) => apiClient.post<ApiResponse<any>>(`/music/jobs/${id}/retry`),
+  remove: (id: string) => apiClient.delete<ApiResponse<{ id: string; deleted: boolean }>>(`/music/jobs/${id}`),
+  resultUrl: (id: string) => withToken(`/api/v1/music/jobs/${id}/result.wav`),
 };

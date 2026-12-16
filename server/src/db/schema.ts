@@ -533,6 +533,36 @@ export function initDatabase(dbPath?: string): Database.Database {
     }
   }
 
+  // 造乐师：prompt → WAV（远程 music generate）
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS music_jobs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      prompt TEXT NOT NULL DEFAULT '',
+      lyrics TEXT,
+      duration_sec REAL NOT NULL DEFAULT 30,
+      bpm REAL,
+      music_key TEXT,
+      seed INTEGER,
+      remote_session_id TEXT,
+      result_wav_path TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      progress REAL NOT NULL DEFAULT 0,
+      message TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT,
+      duration_ms INTEGER,
+      attempt_count INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_music_jobs_user ON music_jobs(user_id);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_music_jobs_status ON music_jobs(status);`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_music_jobs_created ON music_jobs(created_at DESC);`);
+
   // Open platform API keys (external access to TTS / Avatar)
   db.exec(`
     CREATE TABLE IF NOT EXISTS open_api_keys (

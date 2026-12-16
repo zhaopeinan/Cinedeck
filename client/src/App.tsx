@@ -13,6 +13,7 @@ import TranscribePage from './pages/TranscribePage';
 import HyperFramePage from './pages/HyperFramePage';
 import ExplainAnimationPage from './pages/ExplainAnimationPage';
 import SvgStudioPage from './pages/SvgStudioPage';
+import MusicStudioPage from './pages/MusicStudioPage';
 import DubbingPage from './pages/DubbingPage';
 import ProjectAvatarPage from './pages/ProjectAvatarPage';
 import VideoPreviewPage from './pages/VideoPreviewPage';
@@ -98,6 +99,7 @@ const App: React.FC = () => {
             <Route path="/hyperframe" element={<RequireAuth><HyperFramePage /></RequireAuth>} />
             <Route path="/explain" element={<RequireAuth><ExplainAnimationPage /></RequireAuth>} />
             <Route path="/svg-studio" element={<RequireAuth><SvgStudioPage /></RequireAuth>} />
+            <Route path="/music-studio" element={<RequireAuth><MusicStudioPage /></RequireAuth>} />
             <Route path="/project/:id/notes" element={<RequireAuth><NotesCheckPage /></RequireAuth>} />
             <Route path="/project/:id/voice" element={<RequireAuth><VoiceWorkshopPage /></RequireAuth>} />
             <Route path="/project/:id/dubbing" element={<RequireAuth><DubbingPage /></RequireAuth>} />

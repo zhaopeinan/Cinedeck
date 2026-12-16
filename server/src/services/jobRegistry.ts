@@ -26,6 +26,7 @@ import {
 import type { VoiceTtsJobService } from './voiceTtsJobService';
 import type { ExplainBatchService } from './explainBatchService';
 import type { SvgJobService } from './svgJobService';
+import type { MusicJobService } from './musicJobService';
 
 export type JobKind =
   | 'tts_dubbing'
@@ -41,7 +42,8 @@ export type JobKind =
   | 'explain_export'
   | 'explain_batch'
   | 'voice_tts'
-  | 'svg';
+  | 'svg'
+  | 'music';
 
 export type UnifiedJobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
@@ -127,6 +129,7 @@ export interface JobRegistryDeps {
   voiceTtsJobs?: VoiceTtsJobService;
   explainBatches?: ExplainBatchService;
   svgJobs?: SvgJobService;
+  musicJobs?: MusicJobService;
 }
 
 
@@ -160,6 +163,7 @@ export class JobRegistry {
     items.push(...this.fromDialogue(ids));
     items.push(...this.fromVoiceTts(ids));
     items.push(...this.fromSvg(ids));
+    items.push(...this.fromMusic(ids));
     items.push(...this.fromAvatar(ids));
     items.push(...this.fromCompose(ids));
     items.push(...this.fromExplainBatch(ids));
@@ -473,6 +477,38 @@ export class JobRegistry {
         startedAt: r.started_at,
         finishedAt: r.finished_at,
         href: `/svg-studio?job=${r.id}`,
+        cancellable: status === 'queued' || status === 'running',
+        ownerUserId: r.user_id,
+      };
+    });
+  }
+
+  private fromMusic(ownerIds: string[]): UnifiedJob[] {
+    const { sql, params } = ownerInSql(ownerIds);
+    const rows = this.deps.musicJobs?.listForUser(ownerIds, 40)
+      || (this.deps.db.prepare(
+        `SELECT * FROM music_jobs WHERE user_id IN (${sql}) ORDER BY created_at DESC LIMIT 40`,
+      ).all(...params) as any[]);
+
+    const allQueued = this.deps.db
+      .prepare(`SELECT id, status, created_at FROM music_jobs WHERE status IN ('queued','running')`)
+      .all() as Array<{ id: string; status: string; created_at: string }>;
+
+    return rows.map((r: any) => {
+      const status = mapDbStatus(r.status);
+      return {
+        id: r.id,
+        kind: 'music' as const,
+        title: `造乐 · ${String(r.title || r.prompt || r.id).slice(0, 28)}`,
+        status,
+        progress: Number(r.progress) || (status === 'completed' ? 100 : status === 'running' ? 40 : 5),
+        message: status === 'failed' ? (r.error || r.message || '失败') : (r.message || null),
+        queuePosition: status === 'queued' ? queuePosAmong(allQueued, r.id) : null,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        startedAt: r.started_at,
+        finishedAt: r.finished_at,
+        href: `/music-studio?job=${r.id}`,
         cancellable: status === 'queued' || status === 'running',
         ownerUserId: r.user_id,
       };

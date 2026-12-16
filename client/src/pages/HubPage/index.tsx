@@ -4,6 +4,7 @@ import { Button, Card, Col, Row, Typography, Space, Divider } from 'antd';
 import {
   FilePptOutlined, RocketOutlined, UserOutlined, AudioOutlined,
   FileTextOutlined, ExperimentOutlined, FormOutlined, BorderOuterOutlined,
+  CustomerServiceOutlined,
 } from '@ant-design/icons';
 
 const { Title, Text, Paragraph } = Typography;
@@ -127,6 +128,14 @@ const HubPage: React.FC = () => {
       path: '/svg-studio',
       icon: <BorderOuterOutlined />,
       accent: '#08979c',
+    },
+    {
+      key: 'music-studio',
+      title: '造乐师',
+      desc: '文字描述生成乐曲（Ace-Step），支持多任务排队、试听与 WAV 下载。',
+      path: '/music-studio',
+      icon: <CustomerServiceOutlined />,
+      accent: '#c41d7f',
     },
   ];
 

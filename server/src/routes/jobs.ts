@@ -14,8 +14,10 @@ import {
 } from '../services/explainExportQueue';
 import { VoiceTtsJobService } from '../services/voiceTtsJobService';
 import { SvgJobService } from '../services/svgJobService';
+import { MusicJobService } from '../services/musicJobService';
 import { AccessControl, type AccessOpts } from '../services/accessControl';
 import { ProjectService } from '../services/projectService';
+import { pumpMusicQueue } from '../services/musicWorker';
 
 function getUserId(req: Request): string {
   return (req as any).user?.id || '';
@@ -30,6 +32,7 @@ export function createJobsRouter(
     voiceTtsJobs?: VoiceTtsJobService;
     projectService?: ProjectService;
     svgJobs?: SvgJobService;
+    musicJobs?: MusicJobService;
   },
   accessControl?: AccessControl,
 ): Router {
@@ -141,6 +144,10 @@ export function createJobsRouter(
       if (!kind && deps.svgJobs) {
         const s = deps.svgJobs.getOwned(rawId, userId, opts);
         if (s) kind = 'svg';
+      }
+      if (!kind && deps.musicJobs) {
+        const m = deps.musicJobs.getOwned(rawId, userId, opts);
+        if (m) kind = 'music';
       }
     }
 
@@ -304,6 +311,26 @@ export function createJobsRouter(
             });
           }
           const updated = deps.svgJobs.cancel(id);
+          return res.json({ success: true, data: { id, kind, status: updated?.status }, error: null });
+        }
+        case 'music': {
+          if (!deps.musicJobs) {
+            return res.status(400).json({
+              success: false,
+              data: null,
+              error: { code: 'JOB_NO_CANCEL', message: '造乐任务取消不可用' },
+            });
+          }
+          const job = deps.musicJobs.getOwned(id, userId, opts);
+          if (!job) {
+            return res.status(404).json({
+              success: false,
+              data: null,
+              error: { code: '404', message: '任务不存在' },
+            });
+          }
+          const updated = deps.musicJobs.cancel(id);
+          pumpMusicQueue();
           return res.json({ success: true, data: { id, kind, status: updated?.status }, error: null });
         }
         default:
