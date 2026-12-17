@@ -62,6 +62,7 @@ import { initSvgWorker, pumpSvgQueue } from './services/svgWorker';
 import { createSvgRouter } from './routes/svg';
 import { MusicJobService } from './services/musicJobService';
 import { initMusicWorker, pumpMusicQueue } from './services/musicWorker';
+import { checkMusicRemoteHealth } from './services/musicRemoteClient';
 import { createMusicRouter } from './routes/music';
 
 const PORT = process.env.PORT || 3001;
@@ -162,6 +163,11 @@ async function main() {
   app.use('/api/v1/hyperframe', authRequired, createHyperframeRouter(hyperframeJobs, projectService, accessControl));
   app.use('/api/v1/explain', authRequired, createExplainRouter(explainJobs, llmService, explainGenSettings, explainBatches, accessControl));
   app.use('/api/v1/svg', authRequired, createSvgRouter(svgJobs, accessControl));
+  // Music health is public so the studio banner can probe without auth races.
+  app.get('/api/v1/music/health', async (_req, res) => {
+    const health = await checkMusicRemoteHealth();
+    res.json({ success: true, data: health, error: null });
+  });
   app.use('/api/v1/music', authRequired, createMusicRouter(musicJobs, accessControl));
   app.use('/api/v1/workers', createWorkerRouter()); // workers use their own auth (API key)
 
