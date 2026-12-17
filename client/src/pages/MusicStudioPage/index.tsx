@@ -110,15 +110,22 @@ const MusicStudioPage: React.FC = () => {
     };
   }, [jobs, loadJobs, loadHealth]);
 
-  const submit = async () => {
-    const values = await form.validateFields();
+  const submit = async (values?: any) => {
+    if (!values) {
+      try {
+        values = await form.validateFields();
+      } catch (e: any) {
+        if (e?.errorFields?.length) return;
+        message.error(e?.message || '表单校验失败');
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const sampleCount = Math.max(1, Math.min(10, Number(values.sampleCount) || 1));
       const durationSec = Number(values.durationSec);
       if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 3000) {
         message.error('时长需在 5–3000 秒');
-        setSubmitting(false);
         return;
       }
       const res = await musicApi.createJob({
@@ -126,9 +133,9 @@ const MusicStudioPage: React.FC = () => {
         title: values.title || undefined,
         lyrics: values.lyrics || undefined,
         durationSec,
-        bpm: values.bpm ?? undefined,
+        bpm: values.bpm != null && values.bpm !== '' ? Number(values.bpm) : undefined,
         key: values.key || undefined,
-        seed: values.seed ?? undefined,
+        seed: values.seed != null && values.seed !== '' ? Number(values.seed) : undefined,
         sampleCount,
       });
       const data = res.data.data;
@@ -145,6 +152,7 @@ const MusicStudioPage: React.FC = () => {
       form.resetFields(['prompt', 'lyrics', 'title']);
       await loadJobs();
     } catch (e: any) {
+      if (e?.errorFields?.length) return;
       message.error(e?.response?.data?.error?.message || e?.message || '提交失败');
     } finally {
       setSubmitting(false);
@@ -215,7 +223,7 @@ const MusicStudioPage: React.FC = () => {
               form={form}
               layout="vertical"
               initialValues={{ durationSec: 30, sampleCount: 1 }}
-              onFinish={() => void submit()}
+              onFinish={(vals) => void submit(vals)}
             >
               <Form.Item name="title" label="标题（可选）">
                 <Input placeholder="不填则用描述前几字" maxLength={80} />
@@ -235,7 +243,8 @@ const MusicStudioPage: React.FC = () => {
               <Form.Item name="lyrics" label="歌词（可选）">
                 <TextArea rows={3} placeholder="有词歌曲可填；纯音乐可留空" maxLength={4000} />
               </Form.Item>
-              <Space wrap style={{ width: '100%' }} size="middle">
+              {/* 不要用 Space 包 Form.Item：部分 antd 版本会打乱字段注册，导致 UI 有值但提交为空 */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0 16px' }}>
                 <Form.Item
                   name="durationSec"
                   label="时长（秒）"
@@ -243,10 +252,12 @@ const MusicStudioPage: React.FC = () => {
                   rules={[
                     { required: true, message: '请填写时长' },
                     {
-                      type: 'number',
-                      min: 5,
-                      max: 3000,
-                      message: '时长需在 5–3000 秒',
+                      validator: async (_, value) => {
+                        const n = Number(value);
+                        if (!Number.isFinite(n) || n < 5 || n > 3000) {
+                          throw new Error('时长需在 5–3000 秒');
+                        }
+                      },
                     },
                   ]}
                   style={{ marginBottom: 12 }}
@@ -259,10 +270,10 @@ const MusicStudioPage: React.FC = () => {
                   tooltip="同一提示词生成多个不同 seed 的样本，排队后逐个试听再挑选"
                   style={{ marginBottom: 12 }}
                 >
-                  <InputNumber min={1} max={10} />
+                  <InputNumber min={1} max={10} style={{ width: 100 }} />
                 </Form.Item>
                 <Form.Item name="bpm" label="BPM" style={{ marginBottom: 12 }}>
-                  <InputNumber min={40} max={240} placeholder="可选" />
+                  <InputNumber min={40} max={240} placeholder="可选" style={{ width: 100 }} />
                 </Form.Item>
                 <Form.Item name="key" label="调式" style={{ marginBottom: 12 }}>
                   <Input placeholder="如 C major" style={{ width: 120 }} />
@@ -275,7 +286,7 @@ const MusicStudioPage: React.FC = () => {
                 >
                   <InputNumber placeholder="可选" style={{ width: 120 }} />
                 </Form.Item>
-              </Space>
+              </div>
               <Form.Item shouldUpdate={(prev, next) => prev.sampleCount !== next.sampleCount} noStyle>
                 {() => {
                   const n = Math.max(1, Math.min(10, Number(form.getFieldValue('sampleCount')) || 1));
