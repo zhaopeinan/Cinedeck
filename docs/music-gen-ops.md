@@ -25,3 +25,5 @@
 队列策略：本地可堆积多个 `queued`；worker 用 `wait:false` 批量提交，再轮询 session 直至完成并下载 WAV。
 
 多样本：`POST /api/v1/music/jobs` 传 `sampleCount`（1–10）会为同一 prompt 创建多个任务；未指定 seed 时自动分配递增 seed，便于挑一条。
+
+时长：`durationSec` 允许 5–300（与远端一致）；非法值直接 400，不再静默回退成 30。

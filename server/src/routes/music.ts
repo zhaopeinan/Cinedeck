@@ -65,6 +65,13 @@ export function createMusicRouter(jobs: MusicJobService, accessControl?: AccessC
       });
     }
     const durationSec = body.durationSec != null ? Number(body.durationSec) : Number(body.duration);
+    if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 300) {
+      return res.status(400).json({
+        success: false,
+        data: null,
+        error: { code: '4000', message: '时长需在 5–300 秒' },
+      });
+    }
     const rawCount = body.sampleCount != null ? Number(body.sampleCount)
       : (body.count != null ? Number(body.count) : 1);
     const sampleCount = Math.max(1, Math.min(10, Number.isFinite(rawCount) ? Math.floor(rawCount) : 1));
@@ -87,7 +94,7 @@ export function createMusicRouter(jobs: MusicJobService, accessControl?: AccessC
         prompt,
         title,
         lyrics: body.lyrics != null ? String(body.lyrics) : null,
-        durationSec: Number.isFinite(durationSec) ? durationSec : 30,
+        durationSec,
         bpm: body.bpm != null ? Number(body.bpm) : null,
         key: body.key != null ? String(body.key) : null,
         seed: sampleSeed,
