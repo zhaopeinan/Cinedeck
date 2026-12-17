@@ -60,6 +60,9 @@ const MusicStudioPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  /** 受控：避免 InputNumber + Form 丢值导致误报时长非法 */
+  const [durationSec, setDurationSec] = useState(30);
+  const [sampleCount, setSampleCount] = useState(1);
   const [form] = Form.useForm();
   const pollRef = useRef<number | null>(null);
 
@@ -110,33 +113,32 @@ const MusicStudioPage: React.FC = () => {
     };
   }, [jobs, loadJobs, loadHealth]);
 
-  const submit = async (values?: any) => {
-    if (!values) {
-      try {
-        values = await form.validateFields();
-      } catch (e: any) {
-        if (e?.errorFields?.length) return;
-        message.error(e?.message || '表单校验失败');
-        return;
-      }
+  const submit = async () => {
+    let values: any;
+    try {
+      values = await form.validateFields(['prompt', 'title', 'lyrics', 'bpm', 'key', 'seed']);
+    } catch (e: any) {
+      if (e?.errorFields?.length) return;
+      message.error(e?.message || '表单校验失败');
+      return;
+    }
+    const dur = Number(durationSec);
+    const samples = Math.max(1, Math.min(10, Number(sampleCount) || 1));
+    if (!Number.isFinite(dur) || dur < 5 || dur > 3000) {
+      message.error(`时长需在 5–3000 秒（当前：${String(durationSec)}）`);
+      return;
     }
     setSubmitting(true);
     try {
-      const sampleCount = Math.max(1, Math.min(10, Number(values.sampleCount) || 1));
-      const durationSec = Number(values.durationSec);
-      if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 3000) {
-        message.error('时长需在 5–3000 秒');
-        return;
-      }
       const res = await musicApi.createJob({
         prompt: values.prompt,
         title: values.title || undefined,
         lyrics: values.lyrics || undefined,
-        durationSec,
+        durationSec: dur,
         bpm: values.bpm != null && values.bpm !== '' ? Number(values.bpm) : undefined,
         key: values.key || undefined,
         seed: values.seed != null && values.seed !== '' ? Number(values.seed) : undefined,
-        sampleCount,
+        sampleCount: samples,
       });
       const data = res.data.data;
       const jobsCreated: MusicJob[] = Array.isArray(data?.jobs)
@@ -144,7 +146,7 @@ const MusicStudioPage: React.FC = () => {
         : (data ? [data as MusicJob] : []);
       const first = jobsCreated[0];
       message.success(
-        sampleCount > 1
+        samples > 1
           ? `已加入造乐队列（${jobsCreated.length} 个样本）`
           : '已加入造乐队列',
       );
@@ -152,7 +154,6 @@ const MusicStudioPage: React.FC = () => {
       form.resetFields(['prompt', 'lyrics', 'title']);
       await loadJobs();
     } catch (e: any) {
-      if (e?.errorFields?.length) return;
       message.error(e?.response?.data?.error?.message || e?.message || '提交失败');
     } finally {
       setSubmitting(false);
@@ -222,8 +223,7 @@ const MusicStudioPage: React.FC = () => {
             <Form
               form={form}
               layout="vertical"
-              initialValues={{ durationSec: 30, sampleCount: 1 }}
-              onFinish={(vals) => void submit(vals)}
+              onFinish={() => void submit()}
             >
               <Form.Item name="title" label="标题（可选）">
                 <Input placeholder="不填则用描述前几字" maxLength={80} />
@@ -243,34 +243,40 @@ const MusicStudioPage: React.FC = () => {
               <Form.Item name="lyrics" label="歌词（可选）">
                 <TextArea rows={3} placeholder="有词歌曲可填；纯音乐可留空" maxLength={4000} />
               </Form.Item>
-              {/* 不要用 Space 包 Form.Item：部分 antd 版本会打乱字段注册，导致 UI 有值但提交为空 */}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0 16px' }}>
                 <Form.Item
-                  name="durationSec"
                   label="时长（秒）"
-                  tooltip="5–3000 秒；超出范围会被拒绝，不会悄悄改成 30"
-                  rules={[
-                    { required: true, message: '请填写时长' },
-                    {
-                      validator: async (_, value) => {
-                        const n = Number(value);
-                        if (!Number.isFinite(n) || n < 5 || n > 3000) {
-                          throw new Error('时长需在 5–3000 秒');
-                        }
-                      },
-                    },
-                  ]}
+                  tooltip="5–3000 秒"
+                  required
                   style={{ marginBottom: 12 }}
                 >
-                  <InputNumber min={5} max={3000} step={5} style={{ width: 120 }} />
+                  <InputNumber
+                    min={5}
+                    max={3000}
+                    step={5}
+                    value={durationSec}
+                    onChange={(v) => {
+                      if (typeof v === 'number' && Number.isFinite(v)) setDurationSec(v);
+                    }}
+                    style={{ width: 120 }}
+                  />
                 </Form.Item>
                 <Form.Item
-                  name="sampleCount"
                   label="样本数"
                   tooltip="同一提示词生成多个不同 seed 的样本，排队后逐个试听再挑选"
                   style={{ marginBottom: 12 }}
                 >
-                  <InputNumber min={1} max={10} style={{ width: 100 }} />
+                  <InputNumber
+                    min={1}
+                    max={10}
+                    value={sampleCount}
+                    onChange={(v) => {
+                      if (typeof v === 'number' && Number.isFinite(v)) {
+                        setSampleCount(Math.max(1, Math.min(10, Math.floor(v))));
+                      }
+                    }}
+                    style={{ width: 100 }}
+                  />
                 </Form.Item>
                 <Form.Item name="bpm" label="BPM" style={{ marginBottom: 12 }}>
                   <InputNumber min={40} max={240} placeholder="可选" style={{ width: 100 }} />
@@ -287,23 +293,16 @@ const MusicStudioPage: React.FC = () => {
                   <InputNumber placeholder="可选" style={{ width: 120 }} />
                 </Form.Item>
               </div>
-              <Form.Item shouldUpdate={(prev, next) => prev.sampleCount !== next.sampleCount} noStyle>
-                {() => {
-                  const n = Math.max(1, Math.min(10, Number(form.getFieldValue('sampleCount')) || 1));
-                  return (
-                    <Button
-                      type="primary"
-                      icon={<PlusOutlined />}
-                      htmlType="submit"
-                      loading={submitting}
-                      disabled={health?.ok === false}
-                      block
-                    >
-                      {n > 1 ? `加入队列（${n} 个样本）` : '加入队列生成'}
-                    </Button>
-                  );
-                }}
-              </Form.Item>
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                htmlType="submit"
+                loading={submitting}
+                disabled={health?.ok === false}
+                block
+              >
+                {sampleCount > 1 ? `加入队列（${sampleCount} 个样本）` : '加入队列生成'}
+              </Button>
             </Form>
           </Card>
         </Col>
