@@ -182,18 +182,31 @@ export class MusicJobService {
     return Number(row?.n) || 0;
   }
 
+  /**
+   * On process restart: only fail in-flight jobs that never got a remote session.
+   * Jobs with remote_session_id are left as running so the worker can resume polling.
+   */
   recoverStaleRunning(reason = '任务中断：服务重启，请重试'): number {
     const rows = this.listRunning();
     const now = new Date().toISOString();
+    let n = 0;
     for (const row of rows) {
+      if (row.remote_session_id) {
+        this.patch(row.id, {
+          message: '服务已恢复，继续同步远程结果…',
+          progress: Math.max(row.progress || 0, 15),
+        });
+        continue;
+      }
       this.patch(row.id, {
         status: 'failed',
         message: '失败',
         error: reason,
         finished_at: now,
       });
+      n += 1;
     }
-    return rows.length;
+    return n;
   }
 
   patch(

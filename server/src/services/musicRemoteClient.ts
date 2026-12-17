@@ -196,7 +196,8 @@ export async function remoteMusicDownloadWav(sessionId: string, destPath: string
 }
 
 export function isMusicSessionTerminal(status: string): boolean {
-  return /^(completed|done|success|failed|error|cancelled|canceled)$/i.test(status);
+  // Ace-Step gateway uses "complete" (not "completed").
+  return /^(complete|completed|done|success|failed|error|cancelled|canceled)$/i.test(status);
 }
 
 export function isMusicSessionFailed(status: string): boolean {
@@ -204,5 +205,5 @@ export function isMusicSessionFailed(status: string): boolean {
 }
 
 export function isMusicSessionSuccess(status: string): boolean {
-  return /^(completed|done|success)$/i.test(status);
+  return /^(complete|completed|done|success)$/i.test(status);
 }
