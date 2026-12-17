@@ -1053,6 +1053,8 @@ export const musicApi = {
     bpm?: number;
     key?: string;
     seed?: number;
+    /** 同提示词生成几个样本（1–10），各自独立排队 */
+    sampleCount?: number;
   }) => apiClient.post<ApiResponse<any>>('/music/jobs', body, { timeout: 60000 }),
   cancel: (id: string) => apiClient.post<ApiResponse<any>>(`/music/jobs/${id}/cancel`),
   retry: (id: string) => apiClient.post<ApiResponse<any>>(`/music/jobs/${id}/retry`),

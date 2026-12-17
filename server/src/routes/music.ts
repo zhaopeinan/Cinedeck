@@ -65,19 +65,43 @@ export function createMusicRouter(jobs: MusicJobService, accessControl?: AccessC
       });
     }
     const durationSec = body.durationSec != null ? Number(body.durationSec) : Number(body.duration);
-    const row = jobs.create({
-      id: randomUUID(),
-      userId: user.id,
-      prompt,
-      title: body.title ? String(body.title) : undefined,
-      lyrics: body.lyrics != null ? String(body.lyrics) : null,
-      durationSec: Number.isFinite(durationSec) ? durationSec : 30,
-      bpm: body.bpm != null ? Number(body.bpm) : null,
-      key: body.key != null ? String(body.key) : null,
-      seed: body.seed != null ? Number(body.seed) : null,
-    });
+    const rawCount = body.sampleCount != null ? Number(body.sampleCount)
+      : (body.count != null ? Number(body.count) : 1);
+    const sampleCount = Math.max(1, Math.min(10, Number.isFinite(rawCount) ? Math.floor(rawCount) : 1));
+
+    const baseTitle = body.title ? String(body.title).trim() : undefined;
+    const hasUserSeed = body.seed != null && Number.isFinite(Number(body.seed));
+    const baseSeed = hasUserSeed
+      ? Math.trunc(Number(body.seed))
+      : (sampleCount > 1 ? (Math.floor(Math.random() * 2_147_483_647) + 1) : null);
+
+    const created = [];
+    for (let i = 0; i < sampleCount; i += 1) {
+      const sampleSeed = baseSeed == null ? null : (baseSeed + i);
+      const title = sampleCount > 1
+        ? `${(baseTitle || prompt).slice(0, 100)} · 样本 ${i + 1}/${sampleCount}`
+        : baseTitle;
+      created.push(jobs.create({
+        id: randomUUID(),
+        userId: user.id,
+        prompt,
+        title,
+        lyrics: body.lyrics != null ? String(body.lyrics) : null,
+        durationSec: Number.isFinite(durationSec) ? durationSec : 30,
+        bpm: body.bpm != null ? Number(body.bpm) : null,
+        key: body.key != null ? String(body.key) : null,
+        seed: sampleSeed,
+      }));
+    }
     pumpMusicQueue();
-    return res.json({ success: true, data: publicMusicJob(row), error: null });
+    const rows = created.map(publicMusicJob);
+    return res.json({
+      success: true,
+      data: sampleCount === 1
+        ? rows[0]
+        : { job: rows[0], jobs: rows, sampleCount },
+      error: null,
+    });
   });
 
   router.get('/jobs/:id/result.wav', (req: Request, res: Response) => {

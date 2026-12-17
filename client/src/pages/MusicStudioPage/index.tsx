@@ -114,6 +114,7 @@ const MusicStudioPage: React.FC = () => {
     const values = await form.validateFields();
     setSubmitting(true);
     try {
+      const sampleCount = Math.max(1, Math.min(10, Number(values.sampleCount) || 1));
       const res = await musicApi.createJob({
         prompt: values.prompt,
         title: values.title || undefined,
@@ -122,10 +123,19 @@ const MusicStudioPage: React.FC = () => {
         bpm: values.bpm ?? undefined,
         key: values.key || undefined,
         seed: values.seed ?? undefined,
+        sampleCount,
       });
-      const job = res.data.data as MusicJob;
-      message.success('已加入造乐队列');
-      setActiveId(job.id);
+      const data = res.data.data;
+      const jobsCreated: MusicJob[] = Array.isArray(data?.jobs)
+        ? data.jobs
+        : (data ? [data as MusicJob] : []);
+      const first = jobsCreated[0];
+      message.success(
+        sampleCount > 1
+          ? `已加入造乐队列（${jobsCreated.length} 个样本）`
+          : '已加入造乐队列',
+      );
+      if (first?.id) setActiveId(first.id);
       form.resetFields(['prompt', 'lyrics', 'title']);
       await loadJobs();
     } catch (e: any) {
@@ -174,7 +184,7 @@ const MusicStudioPage: React.FC = () => {
     <div style={{ maxWidth: 1200, margin: '0 auto', padding: '24px 16px 48px' }}>
       <Title level={2} style={{ marginBottom: 4 }}>造乐师</Title>
       <Paragraph type="secondary" style={{ marginBottom: 16 }}>
-        用文字描述生成乐曲（Ace-Step · gpu05）。可连续提交多个任务排队；完成后可在线试听并下载 WAV（48 kHz 立体声）。
+        用文字描述生成乐曲（Ace-Step · gpu05）。同一提示词可一次生成多个样本排队试听，选中喜欢的再下载 WAV（48 kHz 立体声）。
       </Paragraph>
 
       {health && (
@@ -198,7 +208,7 @@ const MusicStudioPage: React.FC = () => {
             <Form
               form={form}
               layout="vertical"
-              initialValues={{ durationSec: 30 }}
+              initialValues={{ durationSec: 30, sampleCount: 1 }}
               onFinish={() => void submit()}
             >
               <Form.Item name="title" label="标题（可选）">
@@ -223,26 +233,46 @@ const MusicStudioPage: React.FC = () => {
                 <Form.Item name="durationSec" label="时长（秒）" style={{ marginBottom: 12 }}>
                   <InputNumber min={5} max={180} step={5} />
                 </Form.Item>
+                <Form.Item
+                  name="sampleCount"
+                  label="样本数"
+                  tooltip="同一提示词生成多个不同 seed 的样本，排队后逐个试听再挑选"
+                  style={{ marginBottom: 12 }}
+                >
+                  <InputNumber min={1} max={10} />
+                </Form.Item>
                 <Form.Item name="bpm" label="BPM" style={{ marginBottom: 12 }}>
                   <InputNumber min={40} max={240} placeholder="可选" />
                 </Form.Item>
                 <Form.Item name="key" label="调式" style={{ marginBottom: 12 }}>
                   <Input placeholder="如 C major" style={{ width: 120 }} />
                 </Form.Item>
-                <Form.Item name="seed" label="Seed" style={{ marginBottom: 12 }}>
+                <Form.Item
+                  name="seed"
+                  label="Seed"
+                  tooltip="可选；填了则样本用 seed、seed+1…；不填且多样本时自动分配不同 seed"
+                  style={{ marginBottom: 12 }}
+                >
                   <InputNumber placeholder="可选" style={{ width: 120 }} />
                 </Form.Item>
               </Space>
-              <Button
-                type="primary"
-                icon={<PlusOutlined />}
-                htmlType="submit"
-                loading={submitting}
-                disabled={health?.ok === false}
-                block
-              >
-                加入队列生成
-              </Button>
+              <Form.Item shouldUpdate={(prev, next) => prev.sampleCount !== next.sampleCount} noStyle>
+                {() => {
+                  const n = Math.max(1, Math.min(10, Number(form.getFieldValue('sampleCount')) || 1));
+                  return (
+                    <Button
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      htmlType="submit"
+                      loading={submitting}
+                      disabled={health?.ok === false}
+                      block
+                    >
+                      {n > 1 ? `加入队列（${n} 个样本）` : '加入队列生成'}
+                    </Button>
+                  );
+                }}
+              </Form.Item>
             </Form>
           </Card>
         </Col>
@@ -280,6 +310,7 @@ const MusicStudioPage: React.FC = () => {
                   <div>时长：{active.durationSec}s
                     {active.bpm != null ? ` · BPM ${active.bpm}` : ''}
                     {active.key ? ` · ${active.key}` : ''}
+                    {active.seed != null ? ` · seed ${active.seed}` : ''}
                   </div>
                   <div>耗时：{formatDuration(active.durationMs)}{active.status === 'running' ? '（进行中）' : ''}</div>
                 </div>
