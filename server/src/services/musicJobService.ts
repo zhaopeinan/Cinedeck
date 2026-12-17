@@ -103,9 +103,9 @@ export class MusicJobService {
     const now = new Date().toISOString();
     const prompt = String(input.prompt || '').trim();
     const title = (input.title || prompt || '未命名曲目').slice(0, 120);
-    // Ace-Step gateway accepts at least up to 300s; keep a hard cap to avoid runaway jobs.
+    // Hard cap for runaway jobs; remote Ace-Step accepts long durations.
     const rawDur = Number(input.durationSec);
-    const durationSec = Math.max(5, Math.min(300, Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 30));
+    const durationSec = Math.max(5, Math.min(3000, Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 30));
     const row: MusicJobRow = {
       id: input.id,
       user_id: input.userId,

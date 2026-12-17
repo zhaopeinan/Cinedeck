@@ -26,4 +26,4 @@
 
 多样本：`POST /api/v1/music/jobs` 传 `sampleCount`（1–10）会为同一 prompt 创建多个任务；未指定 seed 时自动分配递增 seed，便于挑一条。
 
-时长：`durationSec` 允许 5–300（与远端一致）；非法值直接 400，不再静默回退成 30。
+时长：`durationSec` 允许 5–3000；非法值直接 400，不再静默回退成 30。长曲目生成与下载可能很久，可调大 `MUSIC_GEN_TIMEOUT_MS`。

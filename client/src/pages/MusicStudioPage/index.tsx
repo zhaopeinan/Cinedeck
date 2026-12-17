@@ -116,8 +116,8 @@ const MusicStudioPage: React.FC = () => {
     try {
       const sampleCount = Math.max(1, Math.min(10, Number(values.sampleCount) || 1));
       const durationSec = Number(values.durationSec);
-      if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 300) {
-        message.error('时长需在 5–300 秒');
+      if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 3000) {
+        message.error('时长需在 5–3000 秒');
         setSubmitting(false);
         return;
       }
@@ -239,19 +239,19 @@ const MusicStudioPage: React.FC = () => {
                 <Form.Item
                   name="durationSec"
                   label="时长（秒）"
-                  tooltip="5–300 秒；超出范围会被拒绝，不会悄悄改成 30"
+                  tooltip="5–3000 秒；超出范围会被拒绝，不会悄悄改成 30"
                   rules={[
                     { required: true, message: '请填写时长' },
                     {
                       type: 'number',
                       min: 5,
-                      max: 300,
-                      message: '时长需在 5–300 秒',
+                      max: 3000,
+                      message: '时长需在 5–3000 秒',
                     },
                   ]}
                   style={{ marginBottom: 12 }}
                 >
-                  <InputNumber min={5} max={300} step={5} style={{ width: 120 }} />
+                  <InputNumber min={5} max={3000} step={5} style={{ width: 120 }} />
                 </Form.Item>
                 <Form.Item
                   name="sampleCount"

@@ -65,11 +65,11 @@ export function createMusicRouter(jobs: MusicJobService, accessControl?: AccessC
       });
     }
     const durationSec = body.durationSec != null ? Number(body.durationSec) : Number(body.duration);
-    if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 300) {
+    if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 3000) {
       return res.status(400).json({
         success: false,
         data: null,
-        error: { code: '4000', message: '时长需在 5–300 秒' },
+        error: { code: '4000', message: '时长需在 5–3000 秒' },
       });
     }
     const rawCount = body.sampleCount != null ? Number(body.sampleCount)

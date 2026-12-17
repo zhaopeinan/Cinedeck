@@ -46,7 +46,7 @@ services:
       - UNLIMITED_SVG_TIMEOUT_MS=18000000
       # 造乐师：T4 :23766 → gpu05 GPU7 music generate（keep_all 保活）
       - MUSIC_GEN_BASE_URL=http://host.docker.internal:23766
-      - MUSIC_GEN_TIMEOUT_MS=1800000
+      - MUSIC_GEN_TIMEOUT_MS=21600000
       # Enable NVENC inside container (encode + CUDA driver libs)
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video

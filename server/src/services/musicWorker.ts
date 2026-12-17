@@ -126,6 +126,8 @@ async function submitOne(row: MusicJobRow): Promise<void> {
       seed: latest.seed ?? undefined,
       bpm: latest.bpm ?? undefined,
       key: latest.music_key || undefined,
+      // Give remote wall-clock room for long tracks (seconds).
+      timeout: Math.max(600, Math.ceil(Number(latest.duration_sec) || 30) * 4),
     });
     const after = jobs.get(row.id);
     if (!after || after.status === 'cancelled') return;
